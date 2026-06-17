@@ -11,3 +11,5 @@ Supported formats:
 - .ogg
 
 Runs on CoreAudio, supports exclussive mode for a seamless playback experience.
+
+Please use an external DAC/amp for the best experience*
