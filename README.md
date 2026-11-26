@@ -7,8 +7,10 @@ Supported formats:
 - .wav
 - .aiff
 - .flac
-- .dsdx
+- .dsf
+- .dff (dsdiff)
 - .ogg
+- .opus
 
 Runs on CoreAudio, supports exclussive mode for a seamless playback experience.
 
