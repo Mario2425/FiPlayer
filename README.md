@@ -1,7 +1,6 @@
 # FiPlayer
 An audio player application built for macOS.
 
-Free*
 Supported formats:
 - .mp3
 - .wav
@@ -15,3 +14,4 @@ Supported formats:
 Runs on CoreAudio, supports exclussive mode for a seamless playback experience.
 
 Please use an external DAC/amp for the best experience*
+
