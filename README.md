@@ -10,6 +10,9 @@ Supported formats:
 - .dff (dsdiff)
 - .ogg
 - .opus
+- .aac
+- .alac
+- .iso
 
 Runs on CoreAudio, supports exclussive mode for a seamless playback experience.
 
