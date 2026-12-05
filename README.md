@@ -1,5 +1,5 @@
 # FiPlayer
-An audio player application built for macOS.
+A lightweight audio player and analyzer tool built for macOS.
 
 Supported formats:
 - .mp3
