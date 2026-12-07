@@ -1,0 +1,173 @@
+# FiPlayer Architecture
+
+## Goal
+
+Build a native macOS audio player centered on high fidelity playback,
+professional DSP control, and precise output-device behavior.
+
+## App Layers
+
+### App Shell
+
+The app shell owns windows, menus, keyboard shortcuts, and high-level
+navigation.
+
+Likely technology:
+
+- SwiftUI for the main interface
+- AppKit bridges where macOS-specific behavior needs lower-level control
+
+### Playback Engine
+
+Playback is split so future codecs do not become transport concerns:
+
+- `SystemPCMSourceLoader` validates first-release file types and opens files.
+- `PCMTrackSource` owns the decoded-file handle and immutable track metadata.
+- `PlaybackEngine` coordinates transport state, timing, and device changes.
+- `PCMOutputEngine` owns `AVAudioEngine`, scheduling, and Core Audio routing.
+
+Future `DSDSource` and direct-output implementations can enter beside these
+types without teaching the PCM decoder about DSD or SACD images.
+
+Early responsibilities:
+
+- Play, pause, stop, seek
+- Current track timing
+- Gapless-readiness in the data model, even if not implemented immediately
+- Playback format reporting
+
+The engine models transport with typed states rather than user-facing strings.
+Scheduling is frame-based so pause, seek, and output-device changes can preserve
+the playback position. Source-file format, processing format, and hardware
+output format are reported separately. The next queue source is opened and
+scheduled before the current source finishes when their processing formats are
+identical. A format boundary instead stops and rebuilds the schedule so the
+output device can be matched safely.
+
+### Output Device Layer
+
+The output layer owns device discovery, selected device state, sample-rate
+control, and exclusive-style behavior.
+
+Exclusive Mode on macOS should be implemented honestly as a combination of:
+
+- Direct output-device selection
+- Sample-rate matching where allowed
+- Hog-mode style device locking where supported
+- A minimized and explicit DSP/output path
+
+The UI can call this `Exclusive Mode`, but diagnostics should expose the
+actual active behaviors.
+
+The current prototype routes the AVAudioEngine output audio unit directly to
+the selected Core Audio device. Exclusive Mode attempts hog-mode ownership,
+matches the device's nominal rate to the source when supported, and reports
+the actual result. Device changes and relevant Core Audio property changes are
+observed live.
+
+Audio preferences persist the selected hardware by stable device UID rather
+than the temporary Core Audio object ID. When the preferred device is absent,
+the device manager can use an available output without forgetting which DAC
+should be selected if it returns.
+
+### DSP Graph
+
+The DSP graph owns processing that changes the audio signal.
+
+Initial graph:
+
+- Input gain
+- Graph EQ
+- Output gain / limiter safety if needed
+- Analyzer taps
+
+The EQ should avoid an artificial band limit. Internally, each band can start
+as a biquad filter. The system should be designed so future optimization can
+batch, suspend, or render filters efficiently without changing the user model.
+
+The active PCM path is now `player -> preamp EQ unit -> main mixer -> output`.
+Only the audio unit's global gain is active; its placeholder filter band stays
+bypassed. Input and post-gain taps feed a lock-free atomic peak accumulator,
+which the main actor reads at UI cadence. The preamp supports `-24...+12 dB`,
+persists its setting, and has an exact audio-unit bypass. Floating-point values
+above full scale are not limited, allowing the headroom meter to report a real
+overload instead of concealing it.
+
+The remaining EQ band model is deliberately not connected to the signal path
+and its prototype screen remains hidden. Each filter type needs offline
+frequency-response, gain, stability, and clipping tests before bands are made
+active or visible.
+
+### Offline Analysis
+
+Offline analysis decodes files in bounded chunks and keeps measurement state
+separate from playback. The first professional metric is a streaming
+TT/DR14-style DR score. Its three-second block statistics remain available to
+the technical report while the default interface presents only the rounded DR
+score and full-track RMS. See `docs/ANALYSIS.md` for the exact contract and
+validation boundary. Analytic reference vectors cover the original 44.1 kHz
+block-size correction, remainder-block behavior, loud-block selection,
+second-highest peak and short-signal fallback, channel aggregation, and final
+rounding.
+
+The same PCM pass feeds `R128Analyzer`, a Swift owner around an opaque C bridge
+to the vendored libebur128 implementation. Loudness/LRA and true peak use
+separate library states: this keeps end-of-file FIR flushing out of integrated
+loudness and LRA while still capturing the final inter-sample peak. The result
+model stores integrated LUFS, LRA, relative gate, and overall and per-channel
+true peak. These values are confined to technical UI and report sections so
+the default analysis remains concise.
+
+Completed batches are converted into immutable `AnalysisHistoryEntry` values.
+`AnalysisHistoryStore` writes a versioned JSON archive atomically under the
+user's Application Support directory, retaining the newest 50 sessions. The
+controller owns current and historical state; reopening history replaces only
+the current presentation and never reruns PCM decoding. The storage protocol is
+injected in tests so persistence, retention, reopen, and deletion behavior can
+be verified without touching user data.
+
+Metadata inspection runs alongside PCM scanning through AVFoundation's
+asynchronous common and format-specific metadata APIs. It normalizes container
+tags into a small immutable model while stream-derived codec properties remain
+separate. A missing encoder tag is never inferred from the codec name.
+
+### Library and Queue
+
+The library owns indexed music metadata. The queue owns the current playback
+order and temporary drag-and-drop sessions.
+
+Early scope:
+
+- Drag files into the player
+- Queue local files
+- Persist recent files and playback settings later
+
+## First Prototype
+
+The first working prototype should prove one thing:
+
+> FiPlayer can play a local file through a chosen macOS output device and
+> accurately show what is happening.
+
+That means the first build does not need a full library, themes, streaming,
+or complex preferences. It needs a trustworthy engine.
+
+## Initial Module Shape
+
+```text
+FiPlayerApp
+Playback
+OutputDevices
+DSP
+Library
+Shared
+```
+
+## Risks To Resolve Early
+
+- How much exclusive-style device control is practical across common macOS
+  devices and DACs
+- Whether AVAudioEngine gives enough routing and format control for the first
+  version, or whether lower-level Audio Units are needed sooner
+- CPU and latency behavior with large EQ band counts
+- Analyzer accuracy and performance when paired with live EQ editing

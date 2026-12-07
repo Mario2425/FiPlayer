@@ -1,0 +1,10 @@
+.DS_Store
+**/xcuserdata/
+**/*.xcuserdatad/
+DerivedData/
+.build/
+.swiftpm/
+*.xcuserstate
+*.xccheckout
+*.xcscmblueprint
+*.profraw
