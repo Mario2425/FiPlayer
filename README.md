@@ -231,7 +231,7 @@ or discuss a focused enhancement.
 
 ## License and Credits
 
-FiPlayer is available under the [MIT License](LICENSE).
+FiPlayer is available under the MPL-2.0 License.
 
 Loudness, LRA, and true-peak analysis use the vendored
 [`libebur128`](https://github.com/jiixyj/libebur128) project, also under the MIT
