@@ -16,8 +16,8 @@ transparent output control, and trustworthy offline measurements.
 
 FiPlayer aims to bring the useful parts of a serious desktop audio tool to the
 Mac without turning into a large media suite. It combines a focused local music
-player with output-device control, live gain monitoring, and foobar2000-style
-offline analysis.
+player with output-device control, live gain monitoring, and
+offline audio analysis.
 
 The project has three priorities:
 
