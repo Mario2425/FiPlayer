@@ -5,7 +5,7 @@ transparent output control, and trustworthy offline measurements.
 
 [![Platform: macOS 15.3+](https://img.shields.io/badge/macOS-15.3%2B-000000?logo=apple)](https://www.apple.com/macos/)
 [![Swift](https://img.shields.io/badge/Swift-5-F05138?logo=swift&logoColor=white)](https://www.swift.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-2ea44f.svg)](LICENSE)
+[![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-2ea44f.svg)](LICENSE)
 
 > [!IMPORTANT]
 > FiPlayer is under active development and does not have a stable release yet.
@@ -231,7 +231,7 @@ or discuss a focused enhancement.
 
 ## License and Credits
 
-FiPlayer is available under the [MIT License](LICENSE).
+FiPlayer is available under the [Mozilla Public License 2.0](LICENSE).
 
 Loudness, LRA, and true-peak analysis use the vendored
 [`libebur128`](https://github.com/jiixyj/libebur128) project, also under the MIT
