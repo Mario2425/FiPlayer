@@ -112,6 +112,31 @@ Support is validated by the file extension and the decoder capabilities
 available through the current PCM source path. DSD playback, DoP, SACD images,
 and audio conversion are roadmap work and are not implemented yet.
 
+## Sample Rates
+
+FiPlayer does not restrict PCM playback to a fixed list of sample rates. A
+track can be opened when its format and sample rate are supported by the macOS
+decoder used by the current PCM source path. The actual hardware rate is then
+limited by the selected Core Audio output device and its driver.
+
+The player reports three rates separately:
+
+- **Source:** the sample rate stored in the audio file.
+- **Processing:** the rate used by FiPlayer's `AVAudioEngine` graph.
+- **Output / Nominal Rate:** the active rate reported by the output device.
+
+With **Exclusive Mode** and **Automatically match the source sample rate**
+enabled, FiPlayer requests the source rate from the selected device. The
+request succeeds only when the device advertises that rate and allows its
+nominal rate to be changed. If it cannot be matched, FiPlayer reports the
+failure and Core Audio may perform sample-rate conversion. The previous device
+rate is restored when Exclusive Mode ends.
+
+Sample-rate matching alone does not guarantee bit-perfect playback. The active
+PCM path currently uses floating-point `AVAudioEngine` processing, and its
+format readouts are the authoritative description of the path in use. DSD and
+PCM/DSD conversion are not implemented yet.
+
 ## Build From Source
 
 ### Requirements
