@@ -69,7 +69,7 @@ The project has three priorities:
 - Compact standard results plus an optional technical view and technical report
 - Cancellable batch analysis, sortable results, mixed-format diagnostics, and
   explicit per-file failures
-- Foobar2000-style plain-text report export
+- Plain-text report export
 - Metadata inspection for common title, artist, album, numbering, genre, year,
   encoder, codec, sample-rate, bit-depth, and channel fields
 - Persistent analysis history for the latest 50 completed sessions, including
