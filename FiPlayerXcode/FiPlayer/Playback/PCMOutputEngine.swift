@@ -21,6 +21,7 @@ protocol PCMOutputRouting: AnyObject {
     func pause()
     func stop()
     func configurePreamp(_ configuration: PreampConfiguration)
+    func configureEqualizer(_ configuration: EqualizerConfiguration)
     func readAndResetDSPMeter() -> DSPMeterSnapshot
     func selectOutputDevice(_ deviceID: AudioObjectID) throws
     func shutdown()
@@ -28,6 +29,7 @@ protocol PCMOutputRouting: AnyObject {
 
 extension PCMOutputRouting {
     func configurePreamp(_ configuration: PreampConfiguration) {}
+    func configureEqualizer(_ configuration: EqualizerConfiguration) {}
     func readAndResetDSPMeter() -> DSPMeterSnapshot { .silence }
 }
 
@@ -36,16 +38,22 @@ final class PCMOutputEngine: PCMOutputRouting {
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
     private let preampUnit = AVAudioUnitEQ(numberOfBands: 1)
+    private let equalizerUnit = AVAudioUnitEQ(numberOfBands: EqualizerConfiguration.maximumSectionCount)
     private let meter = LiveDSPMeter()
 
     init() {
         preampUnit.bands[0].bypass = true
         engine.attach(playerNode)
         engine.attach(preampUnit)
+        engine.attach(equalizerUnit)
         engine.connect(playerNode, to: preampUnit, format: nil)
-        engine.connect(preampUnit, to: engine.mainMixerNode, format: nil)
-        installMeterTaps()
+        engine.connect(preampUnit, to: equalizerUnit, format: nil)
+        engine.connect(equalizerUnit, to: engine.mainMixerNode, format: nil)
+        installMeterTaps(on: equalizerUnit)
+        configureEqualizer(.bypassed)
     }
+
+    var isEqualizerAvailable: Bool { true }
 
     var outputFormat: AudioFormatInfo? {
         let format = engine.outputNode.outputFormat(forBus: 0)
@@ -100,12 +108,33 @@ final class PCMOutputEngine: PCMOutputRouting {
 
     func stop() {
         playerNode.stop()
+        equalizerUnit.reset()
         meter.reset()
     }
 
     func configurePreamp(_ configuration: PreampConfiguration) {
         preampUnit.globalGain = Float(configuration.gainDB)
         preampUnit.bypass = !configuration.isEnabled
+    }
+
+    func configureEqualizer(_ configuration: EqualizerConfiguration) {
+        var index = 0
+        for band in configuration.bands where band.isEnabled {
+            let sanitized = band.sanitized(for: configuration.sampleRate)
+            for filter in nativeFilters(for: sanitized) where index < equalizerUnit.bands.count {
+                let target = equalizerUnit.bands[index]
+                target.filterType = filter.type
+                target.frequency = Float(sanitized.frequency)
+                target.gain = Float(filter.gain)
+                target.bandwidth = Float(filter.bandwidth)
+                target.bypass = false
+                index += 1
+            }
+        }
+        for unusedIndex in index..<equalizerUnit.bands.count {
+            equalizerUnit.bands[unusedIndex].bypass = true
+        }
+        equalizerUnit.bypass = configuration.isBypassed
     }
 
     func readAndResetDSPMeter() -> DSPMeterSnapshot {
@@ -139,17 +168,42 @@ final class PCMOutputEngine: PCMOutputRouting {
         playerNode.stop()
         engine.stop()
         playerNode.removeTap(onBus: 0)
-        preampUnit.removeTap(onBus: 0)
+        equalizerUnit.removeTap(onBus: 0)
+        equalizerUnit.reset()
         meter.reset()
     }
 
-    private func installMeterTaps() {
+    private func installMeterTaps(on outputNode: AVAudioNode) {
         let bufferSize: AVAudioFrameCount = 512
         playerNode.installTap(onBus: 0, bufferSize: bufferSize, format: nil) { [meter] buffer, _ in
             meter.record(buffer, stage: .input)
         }
-        preampUnit.installTap(onBus: 0, bufferSize: bufferSize, format: nil) { [meter] buffer, _ in
+        outputNode.installTap(onBus: 0, bufferSize: bufferSize, format: nil) { [meter] buffer, _ in
             meter.record(buffer, stage: .output)
+        }
+    }
+
+    private func nativeFilters(for band: EQBand) -> [(type: AVAudioUnitEQFilterType, gain: Double, bandwidth: Double)] {
+        let bandwidth = 2 * asinh(1 / (2 * band.q)) / log(2)
+        switch band.filterType {
+        case .bell:
+            return [(.parametric, band.gain, bandwidth)]
+        case .lowShelf:
+            return [(.lowShelf, band.gain, 1)]
+        case .highShelf:
+            return [(.highShelf, band.gain, 1)]
+        case .lowPass:
+            return Array(repeating: (.lowPass, 0, bandwidth), count: band.sectionCost)
+        case .highPass:
+            return Array(repeating: (.highPass, 0, bandwidth), count: band.sectionCost)
+        case .bandPass:
+            return [(.bandPass, 0, bandwidth)]
+        case .notch:
+            return [(.bandStop, 0, bandwidth)]
+        case .allPass:
+            return []
+        case .tiltShelf:
+            return [(.lowShelf, -band.gain * 0.5, 1), (.highShelf, band.gain * 0.5, 1)]
         }
     }
 }

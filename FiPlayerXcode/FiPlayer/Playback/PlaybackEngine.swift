@@ -75,6 +75,7 @@ final class PlaybackEngine: ObservableObject {
         self.output = output ?? PCMOutputEngine()
         self.dspGraph = resolvedDSPGraph
         self.output.configurePreamp(resolvedDSPGraph.configuration)
+        self.output.configureEqualizer(resolvedDSPGraph.equalizerConfiguration)
         resolvedDSPGraph.$preampGainDB
             .combineLatest(resolvedDSPGraph.$isPreampEnabled)
             .sink { [weak self] gainDB, isEnabled in
@@ -83,6 +84,21 @@ final class PlaybackEngine: ObservableObject {
                 )
             }
             .store(in: &dspCancellables)
+        Publishers.CombineLatest3(
+            resolvedDSPGraph.$bands,
+            resolvedDSPGraph.$isEqualizerEnabled,
+            resolvedDSPGraph.$equalizerSampleRate
+        )
+        .sink { [weak self] bands, isEnabled, sampleRate in
+            self?.output.configureEqualizer(
+                EqualizerConfiguration(
+                    bands: bands,
+                    isEnabled: isEnabled,
+                    sampleRate: sampleRate
+                )
+            )
+        }
+        .store(in: &dspCancellables)
         updateOutputFormat()
         if enableSystemMediaControls {
             systemMediaController = SystemMediaController(playback: self)
@@ -188,6 +204,7 @@ final class PlaybackEngine: ObservableObject {
 
         do {
             let source = try sourceLoader.load(url: queue[index].url)
+            dspGraph.setEqualizerSampleRate(source.processingSampleRate)
             currentSource = source
             currentTrack = source.trackInfo
             currentQueueIndex = index

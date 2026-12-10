@@ -13,6 +13,11 @@ struct RootView: View {
                     Label("Player", systemImage: "play.circle")
                 }
 
+            EqualizerView()
+                .tabItem {
+                    Label("EQ", systemImage: "slider.horizontal.3")
+                }
+
             AnalysisView()
                 .tabItem {
                     Label("Analyze", systemImage: "waveform.path.ecg")

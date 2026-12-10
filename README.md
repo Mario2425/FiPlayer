@@ -49,6 +49,11 @@ The project has three priorities:
 - **Exclusive Mode** that attempts Core Audio hog-mode ownership and reports
   what the hardware and driver actually allowed
 - Active preamp from `-24 dB` to `+12 dB`, exact bypass, and persistent settings
+- Native parametric graph EQ with magnitude and unwrapped-phase views
+- Bell, low/high shelf, low/high pass, band-pass, notch, and tilt
+  filters; cut slopes from `6` through `48 dB/oct`
+- Persistent user-created bands with per-band and global bypass, numeric editing,
+  draggable graph nodes, and real-time changes
 - Responsive stereo sample-peak meters with peak hold, clip indicators, and
   live input peak, output peak, and headroom values
 - Floating-point processing above 0 dBFS without a hidden limiter, allowing
@@ -149,19 +154,19 @@ SwiftUI app
 ├── PlaybackEngine         transport, queue, timing, format changes
 ├── PCMOutputEngine        AVAudioEngine graph and device routing
 ├── OutputDeviceManager    Core Audio discovery, rate control, hog mode
-├── DSPGraph               preamp, live metering, future verified EQ
+├── DSPGraph               preamp, graph EQ state, and live metering
 └── AnalysisController     chunked offline analysis and result history
 ```
 
 The active playback path is intentionally small:
 
 ```text
-AVAudioPlayerNode -> AVAudioUnitEQ global gain -> main mixer -> output device
+player -> preamp -> native parametric EQ bank -> main mixer -> output device
 ```
 
-Only the audio unit's global gain is active. The graph-EQ data model exists,
-but filter bands remain disconnected and hidden until their response, gain,
-stability, and clipping behavior are verified.
+The response graph is evaluated from FiPlayer's double-precision biquad model.
+Playback uses an in-process `AVAudioUnitEQ` bank, avoiding plug-in discovery,
+helper applications, and runtime Audio Component registration.
 
 More detail is available in [Architecture](docs/ARCHITECTURE.md) and the
 [DSP Contract](docs/DSP.md).
@@ -201,7 +206,7 @@ Near-term work focuses on reliability before adding more formats:
 - Hardware testing for hot-plug, sleep/wake, sample-rate changes, and common DACs
 - Broader gapless-playback and media-control validation
 - Security-scoped bookmarks for persistent file and folder access
-- A verified parametric graph EQ with user-created bands and presets
+- Graph-EQ presets, A/B comparison, undo, and import/export
 - Ogg Vorbis and Opus
 - DSD-to-PCM, followed by verified DoP output and SACD image support
 - Precise PCM/DSD conversion workflows after the playback paths are proven

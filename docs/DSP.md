@@ -5,11 +5,12 @@
 PCM playback currently uses this AVAudioEngine path:
 
 ```text
-AVAudioPlayerNode -> AVAudioUnitEQ global gain -> main mixer -> output device
+AVAudioPlayerNode -> preamp -> FiPlayer parametric EQ -> main mixer -> output
 ```
 
-The EQ audio unit contains one bypassed placeholder band. Only `globalGain` is
-active. The graph EQ model remains disconnected until each filter is verified.
+The preamp uses `AVAudioUnitEQ` global gain. FiPlayer's custom in-process audio
+unit owns the parametric EQ and uses the same coefficients as the response
+graph. The post-DSP meter tap is after both stages.
 
 ## Preamp
 
@@ -22,6 +23,27 @@ active. The graph EQ model remains disconnected until each filter is verified.
 FiPlayer does not insert a limiter or clip samples in the preamp stage.
 AVAudioEngine's floating-point path may exceed amplitude `1.0`; that condition
 is measured and shown as an overload so users can lower the preamp deliberately.
+
+## Parametric Equalizer
+
+The live EQ supports bell, low shelf, high shelf, low pass, high pass, band
+pass, notch, and tilt shelf filters. Low- and
+high-pass filters provide `6`, `12`, `18`, `24`, `36`, and `48 dB/oct` slopes.
+Frequency is constrained to `10 Hz...98%` of Nyquist, gain to `-24...+24 dB`,
+and Q to `0.1...24`.
+
+The magnitude and unwrapped-phase plots use FiPlayer's double-precision biquad
+model. Live playback is hosted by an in-process `AVAudioUnitEQ` bank. The custom
+C biquad kernel and all-pass response model remain covered by unit tests, but
+are not inserted into the playback graph until their Audio Unit host can be
+integrated without runtime component registration.
+
+There is no fixed user-facing band count. A configuration may use up to 128
+biquad sections as a real-time safety budget; one filter can consume multiple
+sections at steep slopes. The add and duplicate controls stop at that budget
+instead of silently drawing filters the audio kernel cannot render. Disabled
+bands reserve their section cost, and edits that would exceed the budget are
+rejected. Settings and the global bypass state persist locally.
 
 ## Live Metering
 
@@ -65,6 +87,12 @@ Automated tests cover:
 - Explicit callback-presence handling and immediate digital-silence release
 - Stable quarter-second numeric peak aggregation
 - Offline AVAudioEngine rendering at 44.1 kHz stereo and 192 kHz mono
+- Bell gain and first-/second-order all-pass response contracts
+- Finite, stable coefficients for every filter and slope at 44.1, 48, 96, and
+  192 kHz
+- Relative stop-band attenuation for 12 and 48 dB/oct filters
+- Real-time C-kernel output against the exact predicted magnitude response
 
-The next DSP milestone must verify one real parametric filter offline before
-the unlimited graph EQ interface is activated.
+These deterministic checks establish the implementation contract. They do not
+replace listening tests, external analyzer measurements, or hardware coverage
+required before a stable release.

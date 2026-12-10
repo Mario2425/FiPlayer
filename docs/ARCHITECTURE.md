@@ -85,18 +85,20 @@ The EQ should avoid an artificial band limit. Internally, each band can start
 as a biquad filter. The system should be designed so future optimization can
 batch, suspend, or render filters efficiently without changing the user model.
 
-The active PCM path is now `player -> preamp EQ unit -> main mixer -> output`.
-Only the audio unit's global gain is active; its placeholder filter band stays
-bypassed. Input and post-gain taps feed a lock-free atomic peak accumulator,
-which the main actor reads at UI cadence. The preamp supports `-24...+12 dB`,
-persists its setting, and has an exact audio-unit bypass. Floating-point values
-above full scale are not limited, allowing the headroom meter to report a real
-overload instead of concealing it.
+The active PCM path is now
+`player -> preamp EQ unit -> custom parametric EQ -> main mixer -> output`.
+Input and post-EQ taps feed a lock-free atomic peak accumulator, which the main
+actor reads at UI cadence. The preamp supports `-24...+12 dB`, persists its
+setting, and has an exact audio-unit bypass. Floating-point values above full
+scale are not limited, allowing the headroom meter to report a real overload
+instead of concealing it.
 
-The remaining EQ band model is deliberately not connected to the signal path
-and its prototype screen remains hidden. Each filter type needs offline
-frequency-response, gain, stability, and clipping tests before bands are made
-active or visible.
+The custom in-process EQ audio unit consumes atomic configuration snapshots and
+runs a double-precision transposed-direct-form-II cascade without allocating or
+locking on the render thread. Swift owns the persistent filter model and exact
+magnitude/phase evaluation. Both UI and kernel receive coefficients from the
+same implementation. A 128-section processing budget bounds callback cost
+without imposing one fixed number of user bands.
 
 ### Offline Analysis
 

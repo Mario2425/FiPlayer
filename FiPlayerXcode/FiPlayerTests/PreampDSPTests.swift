@@ -45,9 +45,15 @@ struct PreampDSPTests {
 
         graph.preampGainDB = 4.5
         graph.isPreampEnabled = false
+        graph.isEqualizerEnabled = true
+        graph.bands = [
+            EQBand(filterType: .bell, frequency: 2_000, gain: -3, q: 1.25)
+        ]
         let restored = DSPGraph(defaults: defaults)
         #expect(restored.preampGainDB == 4.5)
         #expect(!restored.isPreampEnabled)
+        #expect(restored.isEqualizerEnabled)
+        #expect(restored.bands == graph.bands)
 
         let start = Date(timeIntervalSince1970: 100)
         graph.updateMeter(DSPMeterSnapshot(inputPeak: 0.8, outputPeak: 1.1), at: start)
@@ -74,10 +80,141 @@ struct PreampDSPTests {
         graph.isPreampEnabled = false
         #expect(output.configuration == PreampConfiguration(gainDB: -3.5, isEnabled: false))
 
+        graph.setEqualizerSampleRate(96_000)
+        graph.bands = [EQBand(filterType: .highShelf, frequency: 8_000, gain: 2, q: 0.707)]
+        graph.isEqualizerEnabled = true
+        #expect(output.equalizerConfiguration == graph.equalizerConfiguration)
+
         output.nextMeter = DSPMeterSnapshot(inputPeak: 0.4, outputPeak: 0.2)
         playback.refreshDSPMeters()
         #expect(graph.meter == output.nextMeter)
         playback.shutdown()
+    }
+
+    @Test @MainActor func realOutputEngineProvidesEqualizer() {
+        let output = PCMOutputEngine()
+        #expect(output.isEqualizerAvailable)
+        output.configureEqualizer(.bypassed)
+        output.shutdown()
+    }
+
+    @Test func equalizerBellAndAllPassResponsesMatchTheirContracts() {
+        let sampleRate = 48_000.0
+        let bell = EQBand(filterType: .bell, frequency: 1_000, gain: 6, q: 1)
+        let bellConfiguration = EqualizerConfiguration(
+            bands: [bell],
+            isEnabled: true,
+            sampleRate: sampleRate
+        )
+        #expect(abs(bellConfiguration.magnitudeDB(frequency: 1_000, sampleRate: sampleRate) - 6) < 0.000_001)
+
+        for order in EQAllPassOrder.allCases {
+            let allPass = EQBand(
+                filterType: .allPass,
+                frequency: 2_000,
+                q: 0.707,
+                allPassOrder: order
+            )
+            let configuration = EqualizerConfiguration(
+                bands: [allPass],
+                isEnabled: true,
+                sampleRate: sampleRate
+            )
+            for frequency in [20.0, 500, 2_000, 10_000, 20_000] {
+                #expect(abs(configuration.magnitudeDB(frequency: frequency, sampleRate: sampleRate)) < 0.000_001)
+            }
+            #expect(abs(configuration.phaseDegrees(frequency: 2_000, sampleRate: sampleRate)) > 45)
+        }
+    }
+
+    @Test func everyEqualizerFilterProducesFiniteStableSections() {
+        for sampleRate in [44_100.0, 48_000, 96_000, 192_000] {
+            for filterType in EQFilterType.allCases {
+                for slope in EQFilterSlope.allCases {
+                    let band = EQBand(
+                        filterType: filterType,
+                        frequency: min(8_000, sampleRate * 0.2),
+                        gain: 12,
+                        q: 2,
+                        slope: slope
+                    )
+                    let sections = band.coefficients(sampleRate: sampleRate)
+                    #expect(!sections.isEmpty)
+                    #expect(sections.allSatisfy { $0.polesAreStable })
+                    #expect(sections.allSatisfy {
+                        [$0.b0, $0.b1, $0.b2, $0.a1, $0.a2].allSatisfy(\.isFinite)
+                    })
+                }
+            }
+        }
+    }
+
+    @Test @MainActor func equalizerRefusesBandsBeyondRealtimeSectionBudget() {
+        let suiteName = "PreampDSPTests.EQBudget.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let graph = DSPGraph(defaults: defaults)
+        graph.bands = Array(
+            repeating: EQBand(filterType: .lowPass, slope: .fortyEight),
+            count: EqualizerConfiguration.maximumSectionCount / 4
+        )
+
+        #expect(graph.equalizerSectionCount == EqualizerConfiguration.maximumSectionCount)
+        #expect(graph.reservedEqualizerSectionCount == EqualizerConfiguration.maximumSectionCount)
+        #expect(!graph.canAddBand())
+        #expect(graph.addBand() == nil)
+        #expect(graph.duplicateBand(id: graph.bands[0].id) == nil)
+
+        graph.bands[0].isEnabled = false
+        #expect(graph.equalizerSectionCount == EqualizerConfiguration.maximumSectionCount - 4)
+        #expect(!graph.canAddBand())
+    }
+
+    @Test func higherOrderCutProducesSteeperStopBand() {
+        let sampleRate = 48_000.0
+        let gentle = EqualizerConfiguration(
+            bands: [EQBand(filterType: .lowPass, frequency: 4_000, slope: .twelve)],
+            isEnabled: true,
+            sampleRate: sampleRate
+        )
+        let steep = EqualizerConfiguration(
+            bands: [EQBand(filterType: .lowPass, frequency: 4_000, slope: .fortyEight)],
+            isEnabled: true,
+            sampleRate: sampleRate
+        )
+        let gentleStopBand = gentle.magnitudeDB(frequency: 16_000, sampleRate: sampleRate)
+        let steepStopBand = steep.magnitudeDB(frequency: 16_000, sampleRate: sampleRate)
+        #expect(steepStopBand < gentleStopBand - 40)
+    }
+
+    @Test func realtimeEqualizerKernelMatchesThePredictedResponse() throws {
+        let sampleRate = 48_000.0
+        let frequency = 1_000.0
+        let frameCount: AVAudioFrameCount = 16_384
+        let format = try #require(AVAudioFormat(
+            standardFormatWithSampleRate: sampleRate,
+            channels: 1
+        ))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount))
+        buffer.frameLength = frameCount
+        let samples = try #require(buffer.floatChannelData?[0])
+        for frame in 0..<Int(frameCount) {
+            samples[frame] = Float(0.1 * sin(2 * Double.pi * frequency * Double(frame) / sampleRate))
+        }
+
+        let configuration = EqualizerConfiguration(
+            bands: [EQBand(filterType: .bell, frequency: frequency, gain: 6, q: 1)],
+            isEnabled: true,
+            sampleRate: sampleRate
+        )
+        let kernel = try #require(ParametricEQKernel())
+        kernel.setSampleRate(sampleRate)
+        kernel.configure(configuration)
+        kernel.process(buffer.mutableAudioBufferList, frameCount: frameCount)
+
+        let measuredGain = rmsDecibels(samples: samples, range: 8_192..<Int(frameCount), referenceAmplitude: 0.1)
+        let predictedGain = configuration.magnitudeDB(frequency: frequency, sampleRate: sampleRate)
+        #expect(abs(measuredGain - predictedGain) < 0.02)
     }
 
     @Test func liveMeterReadsFloat64InterleavedBuffersAndResets() throws {
@@ -355,6 +492,21 @@ struct PreampDSPTests {
         engine.stop()
         return peak
     }
+
+    private func rmsDecibels(
+        samples: UnsafeMutablePointer<Float>,
+        range: Range<Int>,
+        referenceAmplitude: Double
+    ) -> Double {
+        var sum = 0.0
+        for frame in range {
+            let sample = Double(samples[frame])
+            sum += sample * sample
+        }
+        let rms = sqrt(sum / Double(range.count))
+        let referenceRMS = referenceAmplitude / sqrt(2)
+        return 20 * log10(rms / referenceRMS)
+    }
 }
 
 @MainActor
@@ -362,6 +514,7 @@ private final class DSPTestOutput: PCMOutputRouting {
     var outputFormat: FiPlayer.AudioFormatInfo? { nil }
     var renderedFrame: AVAudioFramePosition? { nil }
     private(set) var configuration: PreampConfiguration?
+    private(set) var equalizerConfiguration: EqualizerConfiguration?
     var nextMeter = DSPMeterSnapshot.silence
 
     func schedule(
@@ -378,6 +531,10 @@ private final class DSPTestOutput: PCMOutputRouting {
 
     func configurePreamp(_ configuration: PreampConfiguration) {
         self.configuration = configuration
+    }
+
+    func configureEqualizer(_ configuration: EqualizerConfiguration) {
+        equalizerConfiguration = configuration
     }
 
     func readAndResetDSPMeter() -> DSPMeterSnapshot {

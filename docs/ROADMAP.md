@@ -69,9 +69,10 @@ Both codecs feed the existing PCM output path.
 
 - Expand DR and R128 reference-corpus validation
 - Verified preamp and live headroom meter implemented
-- Parametric graph EQ
-- Presets and bypass
-- Offline frequency-response and clipping tests
+- Parametric graph EQ implemented with magnitude and phase plots
+- Filter stability and real-time response tests implemented
+- Presets, A/B comparison, undo, and import/export
+- External analyzer, clipping, and hardware validation
 
 ## 0.4 — DSD-to-PCM
 

@@ -78,14 +78,21 @@ struct ContentView: View {
             Spacer()
 
             StatusBadge(title: playback.status)
-            StatusBadge(
-                title: dspGraph.isPreampEnabled
-                    ? "Preamp \(formattedGain(dspGraph.preampGainDB))"
-                    : "DSP Bypassed"
-            )
+            StatusBadge(title: dspStatus)
             StatusBadge(title: outputDevices.exclusiveModeEnabled ? "Exclusive Active" : "Shared Output")
         }
         .padding(24)
+    }
+
+    private var dspStatus: String {
+        var active: [String] = []
+        if dspGraph.isPreampEnabled {
+            active.append("Preamp \(formattedGain(dspGraph.preampGainDB))")
+        }
+        if dspGraph.isEqualizerEnabled {
+            active.append("EQ \(dspGraph.enabledBandCount)")
+        }
+        return active.isEmpty ? "DSP Bypassed" : active.joined(separator: " • ")
     }
 
     private var transportPanel: some View {

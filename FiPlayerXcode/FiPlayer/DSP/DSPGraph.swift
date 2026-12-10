@@ -201,6 +201,8 @@ final class DSPGraph: ObservableObject {
     private enum Keys {
         static let preampGainDB = "dsp.preampGainDB"
         static let preampEnabled = "dsp.preampEnabled"
+        static let equalizerEnabled = "dsp.equalizerEnabled"
+        static let equalizerBands = "dsp.equalizerBands"
     }
 
     @Published var preampGainDB: Double {
@@ -221,13 +223,24 @@ final class DSPGraph: ObservableObject {
         didSet { defaults.set(isPreampEnabled, forKey: Keys.preampEnabled) }
     }
 
-    let meterMonitor = DSPMeterMonitor()
+    @Published var isEqualizerEnabled: Bool {
+        didSet { defaults.set(isEqualizerEnabled, forKey: Keys.equalizerEnabled) }
+    }
 
-    @Published var bands: [EQBand] = [
-        EQBand(filterType: .lowShelf, frequency: 80, gain: 1.5, q: 0.7, isEnabled: true),
-        EQBand(filterType: .bell, frequency: 1_000, gain: 0, q: 1.0, isEnabled: true),
-        EQBand(filterType: .highShelf, frequency: 10_000, gain: 1.0, q: 0.7, isEnabled: true)
-    ]
+    @Published var bands: [EQBand] {
+        didSet {
+            guard reservedEqualizerSectionCount <= EqualizerConfiguration.maximumSectionCount else {
+                bands = oldValue
+                return
+            }
+            guard let encoded = try? JSONEncoder().encode(bands) else { return }
+            defaults.set(encoded, forKey: Keys.equalizerBands)
+        }
+    }
+
+    @Published private(set) var equalizerSampleRate: Double = 48_000
+
+    let meterMonitor = DSPMeterMonitor()
 
     private let defaults: UserDefaults
 
@@ -239,6 +252,16 @@ final class DSPGraph: ObservableObject {
             PreampConfiguration.gainRange.upperBound
         )
         isPreampEnabled = defaults.object(forKey: Keys.preampEnabled) as? Bool ?? true
+        isEqualizerEnabled = defaults.object(forKey: Keys.equalizerEnabled) as? Bool ?? false
+        if
+            let data = defaults.data(forKey: Keys.equalizerBands),
+            let storedBands = try? JSONDecoder().decode([EQBand].self, from: data),
+            !storedBands.isEmpty
+        {
+            bands = storedBands
+        } else {
+            bands = [EQBand()]
+        }
     }
 
     var configuration: PreampConfiguration {
@@ -253,6 +276,22 @@ final class DSPGraph: ObservableObject {
         bands.filter(\.isEnabled).count
     }
 
+    var equalizerConfiguration: EqualizerConfiguration {
+        EqualizerConfiguration(
+            bands: bands,
+            isEnabled: isEqualizerEnabled,
+            sampleRate: equalizerSampleRate
+        )
+    }
+
+    var equalizerSectionCount: Int {
+        bands.flatMap { $0.coefficients(sampleRate: equalizerSampleRate) }.count
+    }
+
+    var reservedEqualizerSectionCount: Int {
+        bands.reduce(0) { $0 + $1.sectionCost }
+    }
+
     func updateMeter(_ snapshot: DSPMeterSnapshot, at date: Date = Date()) {
         meterMonitor.update(snapshot, at: date)
     }
@@ -265,11 +304,47 @@ final class DSPGraph: ObservableObject {
         meterMonitor.resetIndicators()
     }
 
-    func addBand() {
-        bands.append(EQBand(filterType: .bell, frequency: 1_000, gain: 0, q: 1.0, isEnabled: true))
+    func setEqualizerSampleRate(_ sampleRate: Double) {
+        guard sampleRate.isFinite, sampleRate > 0, sampleRate != equalizerSampleRate else { return }
+        equalizerSampleRate = sampleRate
+    }
+
+    func canAddBand(type: EQFilterType = .bell) -> Bool {
+        let candidate = EQBand(filterType: type)
+        return reservedEqualizerSectionCount + candidate.sectionCost
+            <= EqualizerConfiguration.maximumSectionCount
+    }
+
+    @discardableResult
+    func addBand(type: EQFilterType = .bell, frequency: Double = 1_000) -> UUID? {
+        guard canAddBand(type: type) else { return nil }
+        let band = EQBand(filterType: type, frequency: frequency)
+        bands.append(band)
+        return band.id
     }
 
     func removeBands(at offsets: IndexSet) {
         bands.remove(atOffsets: offsets)
+    }
+
+    func removeBand(id: UUID) {
+        bands.removeAll { $0.id == id }
+    }
+
+    @discardableResult
+    func duplicateBand(id: UUID) -> UUID? {
+        guard let index = bands.firstIndex(where: { $0.id == id }) else { return nil }
+        var copy = bands[index]
+        guard reservedEqualizerSectionCount + copy.sectionCost
+            <= EqualizerConfiguration.maximumSectionCount
+        else { return nil }
+        copy.id = UUID()
+        bands.insert(copy, at: bands.index(after: index))
+        return copy.id
+    }
+
+    func resetEqualizer() {
+        bands = [EQBand()]
+        isEqualizerEnabled = false
     }
 }
