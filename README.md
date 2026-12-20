@@ -40,6 +40,31 @@ The project has three priorities:
 - Gapless scheduling for adjacent tracks with compatible processing formats
 - macOS media controls and Now Playing information
 - Separate source, processing, and hardware-output format readouts
+- Internet-radio URL inspection through `File > Open Stream URL…` (`⌘L`),
+  including bounded M3U/PLS resolution, HLS recognition, redirects, and
+  reported Icecast/Shoutcast station, codec, bitrate, and sample-rate metadata
+- Direct Icecast/Shoutcast MP3, AAC, HE-AAC, native FLAC, and Ogg-contained
+  FLAC playback with incremental Core Audio decoding, bounded buffering,
+  pause/stop, and system media controls
+- Unencrypted HLS live playback with master/media playlists, live-edge startup,
+  master-playlist variant selection, MPEG-TS and fragmented-MP4 decoding, byte ranges,
+  discontinuities, and timed-ID3 track metadata
+- Live ICY station and track metadata with artist/title updates, a restrained
+  LIVE identity in the player, and matching macOS Now Playing information
+- Stall and disconnect recovery with bounded automatic retries, visible
+  connection states, pause/stop cancellation, and immediate manual retry
+- Original-stream recording for direct MP3, AAC, and HE-AAC radio: compressed
+  audio frames are saved without decoding or re-encoding, ICY metadata blocks
+  are excluded, and reconnects resume at a valid frame boundary
+- Atomic recording finalization with a neighboring JSON sidecar containing
+  source details, reported technical values, track changes, reconnect events,
+  and any partial bytes discarded at connection boundaries
+- Radio PCM follows the same preamp, parametric EQ, stereo meters, output-device
+  routing, and decoded sample-rate matching path as local files
+
+> [!NOTE]
+> Encrypted HLS, Ogg Vorbis/Opus, HLS/FLAC original-stream recording, and
+> converted/processed recording modes are later radio milestones.
 
 ### Output and DSP
 
@@ -211,8 +236,9 @@ More detail is available in [Architecture](docs/ARCHITECTURE.md) and the
 
 ## Privacy and Local Data
 
-FiPlayer works with local audio files. Analysis is performed on the Mac, and
-audio samples are not uploaded or copied into the history archive.
+FiPlayer analyzes local audio on the Mac; samples are not uploaded or copied
+into the history archive. Internet-radio playback connects only to the stream
+URL the user opens (including redirects and playlist targets).
 
 Analysis history is stored as versioned JSON at:
 
@@ -232,6 +258,7 @@ Near-term work focuses on reliability before adding more formats:
 - Broader gapless-playback and media-control validation
 - Security-scoped bookmarks for persistent file and folder access
 - Graph-EQ presets, A/B comparison, undo, and import/export
+- Internet-radio capture conversion and processed-output recording modes
 - Ogg Vorbis and Opus
 - DSD-to-PCM, followed by verified DoP output and SACD image support
 - Precise PCM/DSD conversion workflows after the playback paths are proven

@@ -75,6 +75,7 @@ struct FiPlayerTests {
         #expect(PlaybackState.idle.statusText == "Ready")
         #expect(PlaybackState.ready.statusText == "Loaded")
         #expect(PlaybackState.playing.statusText == "Playing")
+        #expect(PlaybackState.reconnecting(attempt: 2, maximum: 5).statusText == "Reconnecting 2/5")
         #expect(PlaybackState.failed("Disconnected").statusText == "Disconnected")
     }
 

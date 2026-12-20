@@ -57,6 +57,26 @@ or clear the archive without affecting source audio files.
 Only fixes, diagnostics, accessibility, and hardware compatibility changes.
 No new codecs.
 
+## Internet Radio — Staged Utility
+
+- URL validation, bounded M3U/PLS resolution, HLS recognition, HTTP/ICY header
+  inspection, and macOS entry points implemented
+- Direct Icecast/Shoutcast MP3, AAC, and HE-AAC decoding into the existing DSP
+  graph implemented
+- Native and Ogg-contained direct FLAC decoding into the existing DSP graph
+  implemented
+- Bounded buffering, cancellation, pause, and stop implemented
+- Live station/title metadata, codec/rate/bitrate reporting, LIVE identity, and
+  macOS Now Playing updates implemented
+- Stall detection, bounded automatic reconnect, cancellation, and manual retry
+  implemented
+- Untouched MP3/AAC original-stream recording with frame-safe reconnects,
+  atomic finalization, and a technical JSON sidecar implemented
+- Unencrypted HLS master/media transport, live-edge scheduling, byte ranges,
+  MPEG-TS/fMP4 decoding, discontinuities, and timed-ID3 metadata implemented
+- Clean conversion and processed-output recording as explicitly separate modes
+- AES-128 HLS decryption and HLS original-stream recording remain separate work
+
 ## 0.2 — Ogg Codecs
 
 - Ogg Vorbis

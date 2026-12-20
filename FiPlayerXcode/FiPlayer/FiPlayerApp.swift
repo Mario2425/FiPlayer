@@ -14,6 +14,7 @@ struct FiPlayerApp: App {
     @StateObject private var dspGraph: DSPGraph
     @StateObject private var audioPreferences: AudioPreferences
     @StateObject private var analysisController = AnalysisController()
+    @StateObject private var streamController = StreamController()
 
     init() {
         let preferences = AudioPreferences()
@@ -34,6 +35,15 @@ struct FiPlayerApp: App {
                 .environmentObject(dspGraph)
                 .environmentObject(audioPreferences)
                 .environmentObject(analysisController)
+                .environmentObject(streamController)
+        }
+        .commands {
+            CommandGroup(after: .newItem) {
+                Button("Open Stream URL…") {
+                    streamController.present()
+                }
+                .keyboardShortcut("l", modifiers: .command)
+            }
         }
 
         Settings {

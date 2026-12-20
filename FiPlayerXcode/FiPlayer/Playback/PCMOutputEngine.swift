@@ -17,6 +17,11 @@ protocol PCMOutputRouting: AnyObject {
         from startFrame: AVAudioFramePosition,
         completion: @escaping @MainActor () -> Void
     ) throws
+    func prepareForStreaming(format: AVAudioFormat) throws
+    func scheduleStreamBuffer(
+        _ buffer: AVAudioPCMBuffer,
+        completion: @escaping @MainActor () -> Void
+    )
     func play() throws
     func pause()
     func stop()
@@ -31,6 +36,13 @@ extension PCMOutputRouting {
     func configurePreamp(_ configuration: PreampConfiguration) {}
     func configureEqualizer(_ configuration: EqualizerConfiguration) {}
     func readAndResetDSPMeter() -> DSPMeterSnapshot { .silence }
+    func prepareForStreaming(format: AVAudioFormat) throws {}
+    func scheduleStreamBuffer(
+        _ buffer: AVAudioPCMBuffer,
+        completion: @escaping @MainActor () -> Void
+    ) {
+        completion()
+    }
 }
 
 @MainActor
@@ -40,6 +52,7 @@ final class PCMOutputEngine: PCMOutputRouting {
     private let preampUnit = AVAudioUnitEQ(numberOfBands: 1)
     private let equalizerUnit = AVAudioUnitEQ(numberOfBands: EqualizerConfiguration.maximumSectionCount)
     private let meter = LiveDSPMeter()
+    private var playerConnectionFormat: AVAudioFormat?
 
     init() {
         preampUnit.bands[0].bypass = true
@@ -76,6 +89,7 @@ final class PCMOutputEngine: PCMOutputRouting {
         from startFrame: AVAudioFramePosition,
         completion: @escaping @MainActor () -> Void
     ) throws {
+        try configurePlayerConnection(format: source.file.processingFormat)
         let remainingFrames = source.length - startFrame
         guard remainingFrames <= AVAudioFramePosition(UInt32.max) else {
             throw PCMOutputEngineError.fileTooLong
@@ -91,6 +105,23 @@ final class PCMOutputEngine: PCMOutputRouting {
             Task { @MainActor in
                 completion()
             }
+        }
+    }
+
+    func prepareForStreaming(format: AVAudioFormat) throws {
+        try configurePlayerConnection(format: format)
+    }
+
+    func scheduleStreamBuffer(
+        _ buffer: AVAudioPCMBuffer,
+        completion: @escaping @MainActor () -> Void
+    ) {
+        playerNode.scheduleBuffer(
+            buffer,
+            completionCallbackType: .dataPlayedBack
+        ) { [buffer] _ in
+            _ = buffer
+            Task { @MainActor in completion() }
         }
     }
 
@@ -180,6 +211,28 @@ final class PCMOutputEngine: PCMOutputRouting {
         }
         outputNode.installTap(onBus: 0, bufferSize: bufferSize, format: nil) { [meter] buffer, _ in
             meter.record(buffer, stage: .output)
+        }
+    }
+
+    private func configurePlayerConnection(format: AVAudioFormat) throws {
+        if playerConnectionFormat?.isEqual(format) == true { return }
+
+        let wasRunning = engine.isRunning
+        playerNode.stop()
+        if wasRunning {
+            engine.stop()
+        }
+        playerNode.removeTap(onBus: 0)
+        engine.disconnectNodeOutput(playerNode)
+        engine.connect(playerNode, to: preampUnit, format: format)
+        playerConnectionFormat = format
+        playerNode.installTap(onBus: 0, bufferSize: 512, format: nil) { [meter] buffer, _ in
+            meter.record(buffer, stage: .input)
+        }
+
+        if wasRunning {
+            engine.prepare()
+            try engine.start()
         }
     }
 

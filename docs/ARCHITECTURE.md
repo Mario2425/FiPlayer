@@ -70,6 +70,57 @@ than the temporary Core Audio object ID. When the preferred device is absent,
 the device manager can use an available output without forgetting which DAC
 should be selected if it returns.
 
+### Network Stream Layer
+
+The internet-radio path keeps transport inspection separate from audio
+decoding. `StreamResolver` validates HTTP/HTTPS locations, follows a bounded
+chain of M3U or PLS wrappers, recognizes HLS without treating its media segments
+as independent stations, and preserves HTTP/ICY metadata as reported values.
+Direct endless responses are stopped after their headers; playlist bodies are
+limited to 512 KiB.
+
+`HLSRadioSession` owns HLS transport instead of bypassing FiPlayer through an
+`AVPlayer`. It resolves master and media playlists, starts near the live edge,
+deduplicates media sequences across reloads, honors explicit and implicit byte
+ranges, and decodes MPEG-TS or initialized fragmented-MP4 segments with
+AVFoundation. The resulting floating-point PCM enters `PCMOutputEngine`, so HLS
+uses the same parametric EQ, preamp, meters, device routing, and buffering rules
+as files and direct radio streams. Timed ID3 title/artist frames become live
+metadata. AES-128 segment decryption is rejected until its key and IV handling
+are implemented and tested.
+
+`StreamHTTPInspecting` is the test boundary between resolution policy and
+`URLSession`. Direct MP3/AAC/HE-AAC and FLAC responses are separated from
+interleaved ICY metadata across arbitrary network-chunk boundaries,
+incrementally parsed with `AudioFileStream`, and converted to planar Float32
+PCM by `AVAudioConverter`. Ambiguous `application/ogg` responses are inspected
+only through their first identification packet. Ogg FLAC pages are then
+reassembled into native FLAC metadata and frame packets before Core Audio;
+Vorbis and Opus remain unsupported and are never mislabeled as FLAC. Complete
+metadata blocks are decoded as UTF-8 with a Latin-1 fallback, normalized into
+station/artist/title identity, and deduplicated before updating the player and
+macOS Now Playing information. A high/low watermark budget suspends network
+input before decoded buffers can grow without bound.
+Those buffers enter the same `PCMOutputEngine` player node as local files, so
+preamp, EQ, meters, device routing, and decoded sample-rate matching remain
+shared rather than duplicated.
+
+Each connection attempt owns a fresh decoder and ICY demultiplexer. The
+playback coordinator keeps the selected station, metadata, DSP configuration,
+and output route while retrying transient network, server, and stall failures
+after 1, 2, 4, 8, and 15 seconds. Stream and attempt generation tokens reject
+late callbacks. Pausing, stopping, changing output devices, or manually
+retrying cancels pending work; terminal URL, certificate, and HTTP failures are
+reported without retrying.
+
+Original-stream recording branches after ICY demultiplexing and before decoding.
+It writes complete MP3 or ADTS AAC frames unchanged on a dedicated serial queue.
+An incomplete tail is discarded at a connection boundary so a retry cannot join
+two partial frames into a corrupt packet. Audio and a versioned JSON sidecar are
+staged beside the selected destination and moved into place only after both are
+complete. Future clean-conversion and processed-output modes will branch before
+and after DSP respectively.
+
 ### DSP Graph
 
 The DSP graph owns processing that changes the audio signal.

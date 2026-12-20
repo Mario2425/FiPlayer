@@ -18,15 +18,20 @@ final class SystemMediaController {
         self.playback = playback
         configureCommands()
 
-        observation = Publishers.CombineLatest4(
-            playback.$currentTrack,
-            playback.$state,
-            playback.$queue,
-            playback.$currentQueueIndex
+        observation = Publishers.CombineLatest(
+            Publishers.CombineLatest4(
+                playback.$currentTrack,
+                playback.$state,
+                playback.$queue,
+                playback.$currentQueueIndex
+            ),
+            playback.$currentStream
         )
-        .sink { [weak self] track, state, queue, currentQueueIndex in
+        .sink { [weak self] local, stream in
+            let (track, state, queue, currentQueueIndex) = local
             self?.refresh(
                 track: track,
+                stream: stream,
                 state: state,
                 queue: queue,
                 currentQueueIndex: currentQueueIndex
@@ -109,36 +114,46 @@ final class SystemMediaController {
 
     private func refresh(
         track: TrackInfo?,
+        stream: LiveStreamInfo?,
         state: PlaybackState,
         queue: [QueuedTrack],
         currentQueueIndex: Int?
     ) {
-        let hasTrack = track != nil
-        commandCenter.playCommand.isEnabled = hasTrack && state != .playing
-        commandCenter.pauseCommand.isEnabled = state == .playing
-        commandCenter.togglePlayPauseCommand.isEnabled = hasTrack
-        commandCenter.stopCommand.isEnabled = hasTrack
-        commandCenter.previousTrackCommand.isEnabled = hasTrack
+        let hasMedia = track != nil || stream != nil
+        commandCenter.playCommand.isEnabled = hasMedia && !playbackIsActive(state)
+        commandCenter.pauseCommand.isEnabled = playbackIsActive(state)
+        commandCenter.togglePlayPauseCommand.isEnabled = hasMedia
+        commandCenter.stopCommand.isEnabled = hasMedia
+        commandCenter.previousTrackCommand.isEnabled = track != nil
         commandCenter.nextTrackCommand.isEnabled = playback?.canGoToNextTrack ?? false
-        commandCenter.changePlaybackPositionCommand.isEnabled = hasTrack
+        commandCenter.changePlaybackPositionCommand.isEnabled = track != nil
 
-        guard let track else {
+        guard hasMedia else {
             infoCenter.nowPlayingInfo = nil
             infoCenter.playbackState = .stopped
             return
         }
 
-        let isPlaying = state == .playing
+        let isPlaying = playbackIsActive(state)
         var information: [String: Any] = [
-            MPMediaItemPropertyTitle: track.title,
-            MPMediaItemPropertyPlaybackDuration: track.duration,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: playback?.currentTime ?? 0,
+            MPMediaItemPropertyTitle: track?.title ?? stream?.nowPlayingTitle ?? "Internet Radio",
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
-            MPNowPlayingInfoPropertyAssetURL: track.url,
             MPNowPlayingInfoPropertyPlaybackQueueCount: queue.count
         ]
+        if let track {
+            information[MPMediaItemPropertyPlaybackDuration] = track.duration
+            information[MPNowPlayingInfoPropertyElapsedPlaybackTime] = playback?.currentTime ?? 0
+            information[MPNowPlayingInfoPropertyAssetURL] = track.url
+        } else if let stream {
+            information[MPNowPlayingInfoPropertyIsLiveStream] = true
+            information[MPNowPlayingInfoPropertyAssetURL] = stream.inspection.resolvedURL
+            information[MPMediaItemPropertyAlbumTitle] = stream.stationName
+            if let artist = stream.nowPlayingArtist {
+                information[MPMediaItemPropertyArtist] = artist
+            }
+        }
         if let currentQueueIndex {
             information[MPNowPlayingInfoPropertyPlaybackQueueIndex] = currentQueueIndex
         }
@@ -149,8 +164,19 @@ final class SystemMediaController {
             infoCenter.playbackState = .playing
         case .paused:
             infoCenter.playbackState = .paused
+        case .connecting, .buffering, .reconnecting:
+            infoCenter.playbackState = .playing
         case .idle, .ready, .stopped, .finished, .failed:
             infoCenter.playbackState = .stopped
+        }
+    }
+
+    private func playbackIsActive(_ state: PlaybackState) -> Bool {
+        switch state {
+        case .playing, .connecting, .buffering, .reconnecting:
+            true
+        case .idle, .ready, .paused, .stopped, .finished, .failed:
+            false
         }
     }
 }

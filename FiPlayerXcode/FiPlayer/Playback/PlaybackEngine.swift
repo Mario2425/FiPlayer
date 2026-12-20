@@ -10,10 +10,14 @@ import AVFoundation
 import Combine
 import CoreAudio
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum PlaybackState: Equatable {
     case idle
     case ready
+    case connecting
+    case buffering
+    case reconnecting(attempt: Int, maximum: Int)
     case playing
     case paused
     case stopped
@@ -26,6 +30,12 @@ enum PlaybackState: Equatable {
             "Ready"
         case .ready:
             "Loaded"
+        case .connecting:
+            "Connecting"
+        case .buffering:
+            "Buffering"
+        case let .reconnecting(attempt, maximum):
+            "Reconnecting \(attempt)/\(maximum)"
         case .playing:
             "Playing"
         case .paused:
@@ -43,16 +53,21 @@ enum PlaybackState: Equatable {
 @MainActor
 final class PlaybackEngine: ObservableObject {
     @Published private(set) var currentTrack: TrackInfo?
+    @Published private(set) var currentStream: LiveStreamInfo?
     @Published private(set) var state: PlaybackState = .idle
     @Published private(set) var outputFormat: AudioFormatInfo?
     @Published private(set) var selectedOutputDeviceID: AudioObjectID?
     @Published private(set) var queue: [QueuedTrack] = []
     @Published private(set) var currentQueueIndex: Int?
     @Published private(set) var lastQueueError: String?
+    @Published private(set) var streamRecordingState: OriginalStreamRecordingState = .idle
 
     private let sourceLoader: PCMSourceLoading
     private let output: any PCMOutputRouting
     private let dspGraph: DSPGraph
+    private let streamSessionFactory: (StreamInspection) throws -> any LiveRadioSessioning
+    private let reconnectPolicy: StreamReconnectPolicy
+    private let reconnectSleep: @Sendable (TimeInterval) async throws -> Void
     private var dspCancellables = Set<AnyCancellable>()
     private var currentSource: PCMTrackSource?
     private var scheduledStartFrame: AVAudioFramePosition = 0
@@ -63,17 +78,41 @@ final class PlaybackEngine: ObservableObject {
     private var prefetchedSource: PCMTrackSource?
     private var prefetchedQueueIndex: Int?
     private var systemMediaController: SystemMediaController?
+    private var liveSession: (any LiveRadioSessioning)?
+    private var streamGeneration = UUID()
+    private var streamAttemptGeneration = UUID()
+    private var reconnectTask: Task<Void, Never>?
+    private var streamRetryCount = 0
+    private var scheduledStreamDuration: TimeInterval = 0
+    private var originalStreamRecorder: OriginalStreamRecorder?
+    private let streamStartupDuration: TimeInterval = 0.6
 
     init(
         sourceLoader: PCMSourceLoading = SystemPCMSourceLoader(),
         output: (any PCMOutputRouting)? = nil,
         dspGraph: DSPGraph? = nil,
-        enableSystemMediaControls: Bool = true
+        enableSystemMediaControls: Bool = true,
+        streamSessionFactory: @escaping (StreamInspection) throws -> any LiveRadioSessioning = {
+            if $0.delivery == .hls {
+                try HLSRadioSession(inspection: $0)
+            } else {
+                try LiveRadioSession(inspection: $0)
+            }
+        },
+        reconnectPolicy: StreamReconnectPolicy = .standard,
+        reconnectSleep: @escaping @Sendable (TimeInterval) async throws -> Void = { delay in
+            try await Task<Never, Never>.sleep(
+                nanoseconds: UInt64(max(delay, 0) * 1_000_000_000)
+            )
+        }
     ) {
         let resolvedDSPGraph = dspGraph ?? DSPGraph()
         self.sourceLoader = sourceLoader
         self.output = output ?? PCMOutputEngine()
         self.dspGraph = resolvedDSPGraph
+        self.streamSessionFactory = streamSessionFactory
+        self.reconnectPolicy = reconnectPolicy
+        self.reconnectSleep = reconnectSleep
         self.output.configurePreamp(resolvedDSPGraph.configuration)
         self.output.configureEqualizer(resolvedDSPGraph.equalizerConfiguration)
         resolvedDSPGraph.$preampGainDB
@@ -106,7 +145,18 @@ final class PlaybackEngine: ObservableObject {
     }
 
     var isPlaying: Bool {
-        state == .playing
+        switch state {
+        case .playing, .connecting, .buffering, .reconnecting:
+            true
+        case .idle, .ready, .paused, .stopped, .finished, .failed:
+            false
+        }
+    }
+
+    var canRetryStream: Bool {
+        guard currentStream != nil, liveSession == nil else { return false }
+        if case .failed = state { return true }
+        return false
     }
 
     var status: String {
@@ -146,6 +196,71 @@ final class PlaybackEngine: ObservableObject {
 
     func load(url: URL) {
         replaceQueue(with: [url])
+    }
+
+    func playStream(_ inspection: StreamInspection) {
+        finishOriginalStreamRecording()
+        stopAndUnloadCurrentTrack()
+        queue = []
+        lastQueueError = nil
+        currentStream = LiveStreamInfo(inspection: inspection, decodedFormat: nil)
+        state = .connecting
+        scheduledStreamDuration = 0
+        streamRetryCount = 0
+        streamGeneration = UUID()
+        startStreamAttempt(inspection, generation: streamGeneration)
+    }
+
+    func chooseOriginalStreamRecordingDestination() {
+        guard let stream = currentStream, originalStreamRecorder == nil else { return }
+        let fileExtension = stream.inspection.codec == .mp3 ? "mp3" : "aac"
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.allowedContentTypes = [UTType(filenameExtension: fileExtension) ?? .data]
+        panel.allowsOtherFileTypes = false
+        panel.nameFieldStringValue = "\(recordingFilenameBase(for: stream.stationName)).\(fileExtension)"
+        panel.message = "Save the original compressed radio stream without re-encoding"
+
+        panel.begin { [weak self] response in
+            guard response == .OK, let destinationURL = panel.url else { return }
+            Task { @MainActor in
+                self?.startOriginalStreamRecording(to: destinationURL)
+            }
+        }
+    }
+
+    func startOriginalStreamRecording(to destinationURL: URL) {
+        guard let stream = currentStream, originalStreamRecorder == nil else { return }
+        do {
+            let recorder = try OriginalStreamRecorder(destinationURL: destinationURL, stream: stream)
+            originalStreamRecorder = recorder
+            liveSession?.onCompressedAudio = { [weak recorder] data in
+                recorder?.append(data)
+            }
+            if let metadata = stream.nowPlaying {
+                recorder.record(metadata: metadata)
+            }
+            streamRecordingState = .recording(recorder.progress())
+        } catch {
+            streamRecordingState = .failed(error.localizedDescription)
+        }
+    }
+
+    func stopOriginalStreamRecording() {
+        finishOriginalStreamRecording()
+    }
+
+    func refreshOriginalStreamRecordingStatus() {
+        guard let recorder = originalStreamRecorder else { return }
+        let progress = recorder.progress()
+        if let errorMessage = progress.errorMessage {
+            originalStreamRecorder = nil
+            liveSession?.onCompressedAudio = nil
+            recorder.cancel()
+            streamRecordingState = .failed(errorMessage)
+        } else {
+            streamRecordingState = .recording(progress)
+        }
     }
 
     func replaceQueue(with urls: [URL]) {
@@ -207,6 +322,7 @@ final class PlaybackEngine: ObservableObject {
             dspGraph.setEqualizerSampleRate(source.processingSampleRate)
             currentSource = source
             currentTrack = source.trackInfo
+            currentStream = nil
             currentQueueIndex = index
             pausedFrame = 0
             scheduledStartFrame = 0
@@ -223,7 +339,7 @@ final class PlaybackEngine: ObservableObject {
     }
 
     func togglePlayback() {
-        guard currentSource != nil else {
+        guard currentSource != nil || currentStream != nil else {
             openAudioFile()
             return
         }
@@ -236,6 +352,26 @@ final class PlaybackEngine: ObservableObject {
     }
 
     func play() {
+        if currentStream != nil {
+            if liveSession == nil {
+                retryStream()
+                return
+            }
+            liveSession?.resume()
+            do {
+                if scheduledStreamDuration > 0 {
+                    try output.play()
+                    updateOutputFormat()
+                    state = .playing
+                } else {
+                    state = .buffering
+                }
+            } catch {
+                state = .failed("Playback failed: \(error.localizedDescription)")
+            }
+            return
+        }
+
         guard let source = currentSource else { return }
 
         if state == .finished || pausedFrame >= source.length {
@@ -257,6 +393,16 @@ final class PlaybackEngine: ObservableObject {
     }
 
     func pause() {
+        if currentStream != nil {
+            guard isPlaying else { return }
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            liveSession?.pause()
+            output.pause()
+            state = .paused
+            return
+        }
+
         guard state == .playing else { return }
         pausedFrame = currentFrame
         output.pause()
@@ -264,6 +410,15 @@ final class PlaybackEngine: ObservableObject {
     }
 
     func stop() {
+        if currentStream != nil {
+            finishOriginalStreamRecording()
+            invalidateStream()
+            output.stop()
+            dspGraph.resetMeter()
+            state = .stopped
+            return
+        }
+
         invalidateSchedule()
         output.stop()
         pausedFrame = 0
@@ -272,12 +427,39 @@ final class PlaybackEngine: ObservableObject {
         state = currentTrack == nil ? .idle : .stopped
     }
 
+    func retryStream() {
+        guard let stream = currentStream else { return }
+        originalStreamRecorder?.endConnection(reason: "Manual retry")
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        liveSession?.stop()
+        liveSession = nil
+        output.stop()
+        scheduledStreamDuration = 0
+        streamRetryCount = 0
+        streamGeneration = UUID()
+        dspGraph.resetMeter()
+        state = .connecting
+        startStreamAttempt(stream.inspection, generation: streamGeneration)
+    }
+
     func refreshDSPMeters(at date: Date = Date()) {
         dspGraph.updateMeter(output.readAndResetDSPMeter(), at: date)
     }
 
     func shutdown() {
+        let recorder = originalStreamRecorder
+        originalStreamRecorder = nil
+        liveSession?.onCompressedAudio = nil
         invalidateSchedule()
+        invalidateStream()
+        if let recorder {
+            do {
+                streamRecordingState = .completed(try recorder.finishSynchronously())
+            } catch {
+                streamRecordingState = .failed(error.localizedDescription)
+            }
+        }
         systemMediaController?.shutdown()
         systemMediaController = nil
         output.shutdown()
@@ -316,6 +498,27 @@ final class PlaybackEngine: ObservableObject {
     func selectOutputDevice(_ deviceID: AudioObjectID?, forceReconfiguration: Bool = false) {
         guard let deviceID else { return }
         guard forceReconfiguration || deviceID != selectedOutputDeviceID else { return }
+
+        if let stream = currentStream {
+            let shouldResume = isPlaying
+            invalidateStream()
+            output.stop()
+            do {
+                try output.selectOutputDevice(deviceID)
+                selectedOutputDeviceID = deviceID
+                updateOutputFormat()
+                if shouldResume {
+                    playStream(stream.inspection)
+                } else {
+                    currentStream = stream
+                    state = .stopped
+                }
+            } catch {
+                currentStream = stream
+                state = .failed(error.localizedDescription)
+            }
+            return
+        }
 
         let shouldResume = state == .playing
         let resumeFrame = currentFrame
@@ -482,10 +685,13 @@ final class PlaybackEngine: ObservableObject {
     }
 
     private func stopAndUnloadCurrentTrack() {
+        finishOriginalStreamRecording()
         invalidateSchedule()
+        invalidateStream()
         output.stop()
         currentSource = nil
         currentTrack = nil
+        currentStream = nil
         currentQueueIndex = nil
         pausedFrame = 0
         scheduledStartFrame = 0
@@ -501,7 +707,232 @@ final class PlaybackEngine: ObservableObject {
         prefetchedQueueIndex = nil
     }
 
+    private func invalidateStream() {
+        streamGeneration = UUID()
+        streamAttemptGeneration = UUID()
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        liveSession?.stop()
+        liveSession?.onCompressedAudio = nil
+        liveSession = nil
+        scheduledStreamDuration = 0
+        streamRetryCount = 0
+    }
+
+    private func startStreamAttempt(_ inspection: StreamInspection, generation: UUID) {
+        guard streamGeneration == generation, currentStream != nil, state != .paused else { return }
+        let attemptGeneration = UUID()
+        streamAttemptGeneration = attemptGeneration
+        state = .connecting
+
+        do {
+            let session = try streamSessionFactory(inspection)
+            liveSession = session
+            if let recorder = originalStreamRecorder {
+                session.onCompressedAudio = { [weak recorder] data in
+                    recorder?.append(data)
+                }
+            }
+            session.onFormat = { [weak self] format in
+                self?.streamDidResolveFormat(
+                    format,
+                    generation: generation,
+                    attemptGeneration: attemptGeneration
+                )
+            }
+            session.onPCMBuffer = { [weak self] buffer in
+                self?.streamDidDecode(
+                    buffer,
+                    generation: generation,
+                    attemptGeneration: attemptGeneration
+                )
+            }
+            session.onMetadata = { [weak self] metadata in
+                self?.streamDidUpdateMetadata(
+                    metadata,
+                    generation: generation,
+                    attemptGeneration: attemptGeneration
+                )
+            }
+            session.onFailure = { [weak self] error in
+                self?.streamDidFail(
+                    error,
+                    generation: generation,
+                    attemptGeneration: attemptGeneration
+                )
+            }
+            session.start()
+        } catch {
+            streamDidFail(
+                error,
+                generation: generation,
+                attemptGeneration: attemptGeneration
+            )
+        }
+    }
+
+    private func streamDidResolveFormat(
+        _ format: AVAudioFormat,
+        generation: UUID,
+        attemptGeneration: UUID
+    ) {
+        guard streamGeneration == generation,
+              streamAttemptGeneration == attemptGeneration,
+              var currentStream else { return }
+        do {
+            try output.prepareForStreaming(format: format)
+            dspGraph.setEqualizerSampleRate(format.sampleRate)
+            currentStream.decodedFormat = AudioFormatInfo(format: format)
+            self.currentStream = currentStream
+            updateOutputFormat()
+            if state != .paused {
+                state = .buffering
+            }
+        } catch {
+            streamDidFail(
+                error,
+                generation: generation,
+                attemptGeneration: attemptGeneration
+            )
+        }
+    }
+
+    private func streamDidDecode(
+        _ buffer: AVAudioPCMBuffer,
+        generation: UUID,
+        attemptGeneration: UUID
+    ) {
+        guard streamGeneration == generation,
+              streamAttemptGeneration == attemptGeneration,
+              currentStream != nil else { return }
+        let duration = Double(buffer.frameLength) / buffer.format.sampleRate
+        scheduledStreamDuration += duration
+        output.scheduleStreamBuffer(buffer) { [weak self] in
+            self?.streamBufferDidPlay(
+                duration: duration,
+                generation: generation,
+                attemptGeneration: attemptGeneration
+            )
+        }
+
+        guard state == .buffering, scheduledStreamDuration >= streamStartupDuration else { return }
+        do {
+            try output.play()
+            updateOutputFormat()
+            streamRetryCount = 0
+            state = .playing
+        } catch {
+            streamDidFail(
+                error,
+                generation: generation,
+                attemptGeneration: attemptGeneration
+            )
+        }
+    }
+
+    private func streamDidUpdateMetadata(
+        _ metadata: ICYTrackMetadata,
+        generation: UUID,
+        attemptGeneration: UUID
+    ) {
+        guard streamGeneration == generation,
+              streamAttemptGeneration == attemptGeneration,
+              var currentStream else { return }
+        currentStream.nowPlaying = metadata
+        self.currentStream = currentStream
+        originalStreamRecorder?.record(metadata: metadata)
+    }
+
+    private func streamBufferDidPlay(
+        duration: TimeInterval,
+        generation: UUID,
+        attemptGeneration: UUID
+    ) {
+        guard streamGeneration == generation,
+              streamAttemptGeneration == attemptGeneration else { return }
+        scheduledStreamDuration = max(scheduledStreamDuration - duration, 0)
+        liveSession?.acknowledgePlayed(duration: duration)
+        if state == .playing, scheduledStreamDuration < 0.01 {
+            output.pause()
+            state = .buffering
+        }
+    }
+
+    private func streamDidFail(
+        _ error: Error,
+        generation: UUID,
+        attemptGeneration: UUID
+    ) {
+        guard streamGeneration == generation,
+              streamAttemptGeneration == attemptGeneration else { return }
+        liveSession?.stop()
+        liveSession = nil
+        originalStreamRecorder?.endConnection(reason: error.localizedDescription)
+        output.stop()
+        scheduledStreamDuration = 0
+        dspGraph.resetMeter()
+
+        guard state != .paused,
+              reconnectPolicy.permitsRetry(after: error),
+              let delay = reconnectPolicy.delay(forRetry: streamRetryCount + 1) else {
+            state = state == .paused ? .paused : .failed(error.localizedDescription)
+            if state != .paused {
+                finishOriginalStreamRecording()
+            }
+            return
+        }
+
+        streamRetryCount += 1
+        state = .reconnecting(
+            attempt: streamRetryCount,
+            maximum: reconnectPolicy.maximumRetries
+        )
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await reconnectSleep(delay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled,
+                  streamGeneration == generation,
+                  let inspection = currentStream?.inspection else { return }
+            reconnectTask = nil
+            startStreamAttempt(inspection, generation: generation)
+        }
+    }
+
     private func updateOutputFormat() {
         outputFormat = output.outputFormat
+    }
+
+    private func finishOriginalStreamRecording() {
+        guard let recorder = originalStreamRecorder else { return }
+        originalStreamRecorder = nil
+        liveSession?.onCompressedAudio = nil
+        let progress = recorder.progress()
+        streamRecordingState = .finalizing(progress)
+
+        Task { [weak self] in
+            do {
+                let result = try await recorder.finish()
+                self?.streamRecordingState = .completed(result)
+            } catch {
+                self?.streamRecordingState = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    private func recordingFilenameBase(for stationName: String) -> String {
+        let invalidCharacters = CharacterSet(charactersIn: "/:\\")
+        let safeStation = stationName
+            .components(separatedBy: invalidCharacters)
+            .joined(separator: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        return "\(safeStation.isEmpty ? "Internet Radio" : safeStation) \(formatter.string(from: Date()))"
     }
 }

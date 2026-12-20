@@ -6,6 +6,8 @@
 import SwiftUI
 
 struct RootView: View {
+    @EnvironmentObject private var streamController: StreamController
+
     var body: some View {
         TabView {
             ContentView()
@@ -22,6 +24,10 @@ struct RootView: View {
                 .tabItem {
                     Label("Analyze", systemImage: "waveform.path.ecg")
                 }
+        }
+        .sheet(isPresented: $streamController.isPresented) {
+            StreamURLSheet()
+                .environmentObject(streamController)
         }
     }
 }

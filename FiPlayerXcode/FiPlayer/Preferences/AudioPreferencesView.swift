@@ -62,7 +62,8 @@ struct AudioPreferencesView: View {
         if enabled,
            outputDevices.exclusiveModeEnabled,
            preferences.automaticallyMatchesSampleRate,
-           let sampleRate = playback.currentTrack?.sourceFormat.sampleRate {
+           let sampleRate = playback.currentTrack?.sourceFormat.sampleRate
+                ?? playback.currentStream?.decodedFormat?.sampleRate {
             _ = outputDevices.matchSelectedDeviceSampleRate(to: sampleRate)
         }
 
