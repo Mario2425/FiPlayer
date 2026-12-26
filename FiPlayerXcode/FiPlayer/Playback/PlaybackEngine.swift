@@ -10,7 +10,6 @@ import AVFoundation
 import Combine
 import CoreAudio
 import SwiftUI
-import UniformTypeIdentifiers
 
 enum PlaybackState: Equatable {
     case idle
@@ -60,7 +59,8 @@ final class PlaybackEngine: ObservableObject {
     @Published private(set) var queue: [QueuedTrack] = []
     @Published private(set) var currentQueueIndex: Int?
     @Published private(set) var lastQueueError: String?
-    @Published private(set) var streamRecordingState: OriginalStreamRecordingState = .idle
+    @Published private(set) var lastStreamFailure: String?
+    @Published private(set) var streamRecordingState: StreamRecordingState = .idle
 
     private let sourceLoader: PCMSourceLoading
     private let output: any PCMOutputRouting
@@ -85,6 +85,7 @@ final class PlaybackEngine: ObservableObject {
     private var streamRetryCount = 0
     private var scheduledStreamDuration: TimeInterval = 0
     private var originalStreamRecorder: OriginalStreamRecorder?
+    private var convertedStreamRecorder: ConvertedStreamRecorder?
     private let streamStartupDuration: TimeInterval = 0.6
 
     init(
@@ -121,6 +122,7 @@ final class PlaybackEngine: ObservableObject {
                 self?.output.configurePreamp(
                     PreampConfiguration(gainDB: gainDB, isEnabled: isEnabled)
                 )
+                self?.recordCurrentProcessingSnapshot()
             }
             .store(in: &dspCancellables)
         Publishers.CombineLatest3(
@@ -136,6 +138,7 @@ final class PlaybackEngine: ObservableObject {
                     sampleRate: sampleRate
                 )
             )
+            self?.recordCurrentProcessingSnapshot()
         }
         .store(in: &dspCancellables)
         updateOutputFormat()
@@ -199,7 +202,7 @@ final class PlaybackEngine: ObservableObject {
     }
 
     func playStream(_ inspection: StreamInspection) {
-        finishOriginalStreamRecording()
+        finishStreamRecording()
         stopAndUnloadCurrentTrack()
         queue = []
         lastQueueError = nil
@@ -212,31 +215,38 @@ final class PlaybackEngine: ObservableObject {
     }
 
     func chooseOriginalStreamRecordingDestination() {
-        guard let stream = currentStream, originalStreamRecorder == nil else { return }
-        let fileExtension = stream.inspection.codec == .mp3 ? "mp3" : "aac"
-        let panel = NSSavePanel()
-        panel.canCreateDirectories = true
-        panel.allowedContentTypes = [UTType(filenameExtension: fileExtension) ?? .data]
-        panel.allowsOtherFileTypes = false
-        panel.nameFieldStringValue = "\(recordingFilenameBase(for: stream.stationName)).\(fileExtension)"
-        panel.message = "Save the original compressed radio stream without re-encoding"
-
-        panel.begin { [weak self] response in
-            guard response == .OK, let destinationURL = panel.url else { return }
-            Task { @MainActor in
-                self?.startOriginalStreamRecording(to: destinationURL)
-            }
+        guard let stream = currentStream,
+              !streamRecordingState.isActive,
+              originalStreamRecorder == nil,
+              convertedStreamRecorder == nil else { return }
+        let fileExtension: String
+        switch stream.inspection.codec {
+        case .mp3:
+            fileExtension = "mp3"
+        case .flac:
+            fileExtension = stream.inspection.isOggFLAC ? "oga" : "flac"
+        case .aac, .aacPlus:
+            fileExtension = "aac"
+        case .hls:
+            fileExtension = "hls"
+        case .opus, .unknown:
+            return
+        }
+        let filename = "\(recordingFilenameBase(for: stream.stationName)).\(fileExtension)"
+        chooseRecordingFolder(filename: filename) { [weak self] destinationURL, access in
+            self?.startOriginalStreamRecording(to: destinationURL, folderAccess: access)
         }
     }
 
-    func startOriginalStreamRecording(to destinationURL: URL) {
-        guard let stream = currentStream, originalStreamRecorder == nil else { return }
+    func startOriginalStreamRecording(to destinationURL: URL, folderAccess: RecordingFolderAccess? = nil) {
+        guard let stream = currentStream,
+              !streamRecordingState.isActive,
+              originalStreamRecorder == nil,
+              convertedStreamRecorder == nil else { return }
         do {
-            let recorder = try OriginalStreamRecorder(destinationURL: destinationURL, stream: stream)
+            let recorder = try OriginalStreamRecorder(destinationURL: destinationURL, stream: stream, folderAccess: folderAccess)
             originalStreamRecorder = recorder
-            liveSession?.onCompressedAudio = { [weak recorder] data in
-                recorder?.append(data)
-            }
+            setOriginalRecordingHandler(recorder, on: liveSession)
             if let metadata = stream.nowPlaying {
                 recorder.record(metadata: metadata)
             }
@@ -246,17 +256,103 @@ final class PlaybackEngine: ObservableObject {
         }
     }
 
-    func stopOriginalStreamRecording() {
-        finishOriginalStreamRecording()
+    func stopStreamRecording() {
+        finishStreamRecording()
     }
 
-    func refreshOriginalStreamRecordingStatus() {
-        guard let recorder = originalStreamRecorder else { return }
-        let progress = recorder.progress()
+    func chooseConvertedStreamRecordingDestination(preset: ConvertedRecordingPreset) {
+        guard let stream = currentStream,
+              !streamRecordingState.isActive,
+              stream.decodedFormat != nil,
+              originalStreamRecorder == nil,
+              convertedStreamRecorder == nil else { return }
+        let fileExtension = preset.format.fileExtension
+        let filename = "\(recordingFilenameBase(for: stream.stationName)).\(fileExtension)"
+        chooseRecordingFolder(filename: filename) { [weak self] destinationURL, access in
+            self?.startConvertedStreamRecording(to: destinationURL, preset: preset, folderAccess: access)
+        }
+    }
+
+    func startConvertedStreamRecording(
+        to destinationURL: URL, preset: ConvertedRecordingPreset, folderAccess: RecordingFolderAccess? = nil
+    ) {
+        guard let stream = currentStream,
+              !streamRecordingState.isActive,
+              stream.decodedFormat != nil,
+              originalStreamRecorder == nil,
+              convertedStreamRecorder == nil else { return }
+        do {
+            let recorder = try ConvertedStreamRecorder(
+                destinationURL: destinationURL,
+                stream: stream,
+                preset: preset,
+                folderAccess: folderAccess
+            )
+            convertedStreamRecorder = recorder
+            if let metadata = stream.nowPlaying { recorder.record(metadata: metadata) }
+            streamRecordingState = .recording(recorder.progress())
+        } catch {
+            streamRecordingState = .failed(error.localizedDescription)
+        }
+    }
+
+    func chooseProcessedStreamRecordingDestination(preset: ConvertedRecordingPreset) {
+        guard let stream = currentStream,
+              !streamRecordingState.isActive,
+              stream.decodedFormat != nil,
+              originalStreamRecorder == nil,
+              convertedStreamRecorder == nil else { return }
+        let fileExtension = preset.format.fileExtension
+        let filename = "\(recordingFilenameBase(for: stream.stationName)) Processed.\(fileExtension)"
+        chooseRecordingFolder(filename: filename) { [weak self] destinationURL, access in
+            self?.startProcessedStreamRecording(to: destinationURL, preset: preset, folderAccess: access)
+        }
+    }
+
+    func startProcessedStreamRecording(
+        to destinationURL: URL, preset: ConvertedRecordingPreset, folderAccess: RecordingFolderAccess? = nil
+    ) {
+        guard let stream = currentStream,
+              !streamRecordingState.isActive,
+              stream.decodedFormat != nil,
+              originalStreamRecorder == nil,
+              convertedStreamRecorder == nil else { return }
+        do {
+            let recorder = try ConvertedStreamRecorder(
+                destinationURL: destinationURL,
+                stream: stream,
+                preset: preset,
+                mode: .processedOutput,
+                processingSnapshot: currentProcessingSnapshot(),
+                folderAccess: folderAccess
+            )
+            try output.startProcessedOutputCapture(
+                handler: { [weak recorder] buffer in recorder?.appendSynchronously(buffer) },
+                failureHandler: { [weak recorder] error in recorder?.fail(error) }
+            )
+            convertedStreamRecorder = recorder
+            if let metadata = stream.nowPlaying { recorder.record(metadata: metadata) }
+            streamRecordingState = .recording(recorder.progress())
+        } catch {
+            _ = output.stopProcessedOutputCapture()
+            streamRecordingState = .failed(error.localizedDescription)
+        }
+    }
+
+    func refreshStreamRecordingStatus() {
+        let progress = originalStreamRecorder?.progress() ?? convertedStreamRecorder?.progress()
+        guard let progress else { return }
         if let errorMessage = progress.errorMessage {
+            let original = originalStreamRecorder
+            let converted = convertedStreamRecorder
             originalStreamRecorder = nil
-            liveSession?.onCompressedAudio = nil
-            recorder.cancel()
+            convertedStreamRecorder = nil
+            setOriginalRecordingHandler(nil, on: liveSession)
+            if converted?.mode == .processedOutput {
+                _ = output.stopProcessedOutputCapture()
+            }
+            original?.cancel()
+            converted?.cancel()
             streamRecordingState = .failed(errorMessage)
         } else {
             streamRecordingState = .recording(progress)
@@ -411,7 +507,7 @@ final class PlaybackEngine: ObservableObject {
 
     func stop() {
         if currentStream != nil {
-            finishOriginalStreamRecording()
+            finishStreamRecording()
             invalidateStream()
             output.stop()
             dspGraph.resetMeter()
@@ -429,7 +525,10 @@ final class PlaybackEngine: ObservableObject {
 
     func retryStream() {
         guard let stream = currentStream else { return }
+        lastStreamFailure = nil
+        setOriginalRecordingHandler(nil, on: liveSession)
         originalStreamRecorder?.endConnection(reason: "Manual retry")
+        convertedStreamRecorder?.endConnection(reason: "Manual retry")
         reconnectTask?.cancel()
         reconnectTask = nil
         liveSession?.stop()
@@ -448,14 +547,26 @@ final class PlaybackEngine: ObservableObject {
     }
 
     func shutdown() {
-        let recorder = originalStreamRecorder
+        let original = originalStreamRecorder
+        let converted = convertedStreamRecorder
+        if converted?.mode == .processedOutput {
+            let droppedFrames = output.stopProcessedOutputCapture()
+            converted?.recordDroppedFrames(droppedFrames)
+        }
         originalStreamRecorder = nil
-        liveSession?.onCompressedAudio = nil
+        convertedStreamRecorder = nil
+        setOriginalRecordingHandler(nil, on: liveSession)
         invalidateSchedule()
         invalidateStream()
-        if let recorder {
+        if let original {
             do {
-                streamRecordingState = .completed(try recorder.finishSynchronously())
+                streamRecordingState = .completed(try original.finishSynchronously())
+            } catch {
+                streamRecordingState = .failed(error.localizedDescription)
+            }
+        } else if let converted {
+            do {
+                streamRecordingState = .completed(try converted.finishSynchronously())
             } catch {
                 streamRecordingState = .failed(error.localizedDescription)
             }
@@ -685,7 +796,7 @@ final class PlaybackEngine: ObservableObject {
     }
 
     private func stopAndUnloadCurrentTrack() {
-        finishOriginalStreamRecording()
+        finishStreamRecording()
         invalidateSchedule()
         invalidateStream()
         output.stop()
@@ -707,13 +818,28 @@ final class PlaybackEngine: ObservableObject {
         prefetchedQueueIndex = nil
     }
 
+    private func setOriginalRecordingHandler(_ recorder: OriginalStreamRecorder?, on session: LiveRadioSessioning?) {
+        if let hls = session as? HLSRadioSession {
+            if let recorder {
+                hls.setOriginalSegmentHandler { [weak recorder] in recorder?.appendHLSSegment($0) }
+            } else {
+                hls.setOriginalSegmentHandler(nil)
+            }
+        } else if let recorder {
+            session?.onCompressedAudio = { [weak recorder] in recorder?.append($0) }
+        } else {
+            session?.onCompressedAudio = nil
+        }
+    }
+
     private func invalidateStream() {
         streamGeneration = UUID()
+        lastStreamFailure = nil
         streamAttemptGeneration = UUID()
         reconnectTask?.cancel()
         reconnectTask = nil
         liveSession?.stop()
-        liveSession?.onCompressedAudio = nil
+        setOriginalRecordingHandler(nil, on: liveSession)
         liveSession = nil
         scheduledStreamDuration = 0
         streamRetryCount = 0
@@ -724,14 +850,17 @@ final class PlaybackEngine: ObservableObject {
         let attemptGeneration = UUID()
         streamAttemptGeneration = attemptGeneration
         state = .connecting
+        currentStream?.measuredBitrateKbps = nil
 
         do {
             let session = try streamSessionFactory(inspection)
             liveSession = session
-            if let recorder = originalStreamRecorder {
-                session.onCompressedAudio = { [weak recorder] data in
-                    recorder?.append(data)
-                }
+            setOriginalRecordingHandler(originalStreamRecorder, on: session)
+            session.onBitrate = { [weak self] bitrate in
+                guard let self, streamGeneration == generation,
+                      streamAttemptGeneration == attemptGeneration,
+                      currentStream?.measuredBitrateKbps != bitrate else { return }
+                currentStream?.measuredBitrateKbps = bitrate
             }
             session.onFormat = { [weak self] format in
                 self?.streamDidResolveFormat(
@@ -807,6 +936,9 @@ final class PlaybackEngine: ObservableObject {
               currentStream != nil else { return }
         let duration = Double(buffer.frameLength) / buffer.format.sampleRate
         scheduledStreamDuration += duration
+        if convertedStreamRecorder?.mode == .cleanConversion {
+            convertedStreamRecorder?.append(buffer)
+        }
         output.scheduleStreamBuffer(buffer) { [weak self] in
             self?.streamBufferDidPlay(
                 duration: duration,
@@ -820,6 +952,7 @@ final class PlaybackEngine: ObservableObject {
             try output.play()
             updateOutputFormat()
             streamRetryCount = 0
+            lastStreamFailure = nil
             state = .playing
         } catch {
             streamDidFail(
@@ -841,6 +974,7 @@ final class PlaybackEngine: ObservableObject {
         currentStream.nowPlaying = metadata
         self.currentStream = currentStream
         originalStreamRecorder?.record(metadata: metadata)
+        convertedStreamRecorder?.record(metadata: metadata)
     }
 
     private func streamBufferDidPlay(
@@ -865,9 +999,13 @@ final class PlaybackEngine: ObservableObject {
     ) {
         guard streamGeneration == generation,
               streamAttemptGeneration == attemptGeneration else { return }
+        streamAttemptGeneration = UUID()
+        lastStreamFailure = error.localizedDescription
+        setOriginalRecordingHandler(nil, on: liveSession)
         liveSession?.stop()
         liveSession = nil
         originalStreamRecorder?.endConnection(reason: error.localizedDescription)
+        convertedStreamRecorder?.endConnection(reason: error.localizedDescription)
         output.stop()
         scheduledStreamDuration = 0
         dspGraph.resetMeter()
@@ -877,7 +1015,7 @@ final class PlaybackEngine: ObservableObject {
               let delay = reconnectPolicy.delay(forRetry: streamRetryCount + 1) else {
             state = state == .paused ? .paused : .failed(error.localizedDescription)
             if state != .paused {
-                finishOriginalStreamRecording()
+                finishStreamRecording()
             }
             return
         }
@@ -907,19 +1045,70 @@ final class PlaybackEngine: ObservableObject {
         outputFormat = output.outputFormat
     }
 
-    private func finishOriginalStreamRecording() {
-        guard let recorder = originalStreamRecorder else { return }
+    private func currentProcessingSnapshot() -> ProcessedRecordingSnapshot {
+        ProcessedRecordingSnapshot(
+            preampGainDB: dspGraph.preampGainDB,
+            isPreampEnabled: dspGraph.isPreampEnabled,
+            isEqualizerEnabled: dspGraph.isEqualizerEnabled,
+            equalizerSampleRate: dspGraph.equalizerConfiguration.sampleRate,
+            equalizerBands: dspGraph.bands
+        )
+    }
+
+    private func recordCurrentProcessingSnapshot() {
+        guard convertedStreamRecorder?.mode == .processedOutput else { return }
+        convertedStreamRecorder?.record(processingSnapshot: currentProcessingSnapshot())
+    }
+
+    private func finishStreamRecording() {
+        guard originalStreamRecorder != nil || convertedStreamRecorder != nil else { return }
+        let original = originalStreamRecorder
+        let converted = convertedStreamRecorder
+        if converted?.mode == .processedOutput {
+            let droppedFrames = output.stopProcessedOutputCapture()
+            converted?.recordDroppedFrames(droppedFrames)
+        }
         originalStreamRecorder = nil
-        liveSession?.onCompressedAudio = nil
-        let progress = recorder.progress()
+        convertedStreamRecorder = nil
+        setOriginalRecordingHandler(nil, on: liveSession)
+        let progress = original?.progress() ?? converted?.progress()
+        guard let progress else { return }
         streamRecordingState = .finalizing(progress)
 
         Task { [weak self] in
             do {
-                let result = try await recorder.finish()
+                let result: StreamRecordingResult
+                if let original {
+                    result = try await original.finish()
+                } else if let converted {
+                    result = try await converted.finish()
+                } else {
+                    return
+                }
                 self?.streamRecordingState = .completed(result)
             } catch {
                 self?.streamRecordingState = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    private func chooseRecordingFolder(
+        filename: String,
+        start: @escaping @MainActor (URL, RecordingFolderAccess) -> Void
+    ) {
+        let panel = NSOpenPanel()
+        panel.title = "Recording Folder"
+        panel.message = "Save \(filename) and its JSON log in this folder."
+        panel.prompt = "Record Here"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.begin { response in
+            guard response == .OK, let folder = panel.url else { return }
+            let access = RecordingFolderAccess(folder)
+            Task { @MainActor in
+                start(folder.appendingPathComponent(filename), access)
             }
         }
     }

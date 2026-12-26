@@ -7,9 +7,17 @@ import AudioToolbox
 import AVFoundation
 import Foundation
 
-final class CompressedStreamDecoder {
+protocol RadioAudioDecoding: AnyObject {
+    var onFormat: ((AVAudioFormat) -> Void)? { get set }
+    var onPCMBuffer: ((AVAudioPCMBuffer) -> Void)? { get set }
+    var onPacketTiming: ((Int, Double) -> Void)? { get set }
+    func append(_ data: Data) throws
+}
+
+final class CompressedStreamDecoder: RadioAudioDecoding {
     var onFormat: ((AVAudioFormat) -> Void)?
     var onPCMBuffer: ((AVAudioPCMBuffer) -> Void)?
+    var onPacketTiming: ((Int, Double) -> Void)?
     var onError: ((Error) -> Void)?
 
     private var stream: AudioFileStreamID?
@@ -18,8 +26,10 @@ final class CompressedStreamDecoder {
     private var maximumPacketSize: UInt32 = 2_048
     private var hasReportedFormat = false
     private var terminalError: Error?
+    private let codec: StreamCodec
 
     init(codec: StreamCodec) throws {
+        self.codec = codec
         let status = AudioFileStreamOpen(
             Unmanaged.passUnretained(self).toOpaque(),
             streamPropertyListener,
@@ -70,7 +80,7 @@ final class CompressedStreamDecoder {
             kAudioFileAAC_ADTSType
         case .flac:
             kAudioFileFLACType
-        case .hls, .unknown:
+        case .opus, .hls, .unknown:
             0
         }
     }
@@ -251,6 +261,32 @@ final class CompressedStreamDecoder {
                 total + UInt64(max(descriptions[index].mVariableFramesInPacket, 0))
             }
         } ?? 0
+        if let onPacketTiming {
+            let nominal = Int(converter.inputFormat.streamDescription.pointee.mFramesPerPacket)
+            var frames = 0
+            var bytes = 0
+            for index in 0..<Int(packetCount) {
+                if let packet = packetDescriptions?[index] {
+                    let start = Int(packet.mStartOffset)
+                    let size = Int(packet.mDataByteSize)
+                    guard start >= 0, size > 0, start <= Int(byteCount) - size else { continue }
+                    let exactFLACFrames = codec == .flac
+                        ? Self.flacFrameCount(UnsafeRawBufferPointer(start: inputData + start, count: size))
+                        : nil
+                    let count = exactFLACFrames
+                        ?? (packet.mVariableFramesInPacket > 0 ? Int(packet.mVariableFramesInPacket) : nominal)
+                    if count > 0 {
+                        frames += count
+                        bytes += size
+                    }
+                } else if nominal > 0 {
+                    frames = nominal * Int(packetCount)
+                    bytes = Int(byteCount)
+                    break
+                }
+            }
+            if frames > 0 { onPacketTiming(bytes, Double(frames) / outputFormat.sampleRate) }
+        }
         let framesPerPacket = max(converter.inputFormat.streamDescription.pointee.mFramesPerPacket, 1_024)
         let estimatedFrames = UInt64(packetCount) * UInt64(framesPerPacket)
         let capacity = AVAudioFrameCount(min(
@@ -295,6 +331,24 @@ final class CompressedStreamDecoder {
                 fail(StreamDecodeError.converterFailed("Core Audio returned an unknown conversion status."))
                 return
             }
+        }
+    }
+
+    private static func flacFrameCount(_ packet: UnsafeRawBufferPointer) -> Int? {
+        guard packet.count >= 6, packet[0] == 0xff, packet[1] & 0xfe == 0xf8 else { return nil }
+        let code = Int(packet[2] >> 4)
+        switch code {
+        case 1: return 192
+        case 2...5: return 576 << (code - 2)
+        case 6, 7:
+            // The optional block size follows the UTF-8-coded frame or sample index.
+            let first = packet[4]
+            let length = first & 0x80 == 0 ? 1 : (~first).leadingZeroBitCount
+            guard (1...7).contains(length), packet.count > 4 + length + (code - 6) else { return nil }
+            let offset = 4 + length
+            return code == 6 ? Int(packet[offset]) + 1 : (Int(packet[offset]) << 8 | Int(packet[offset + 1])) + 1
+        case 8...15: return 256 << (code - 8)
+        default: return nil
         }
     }
 

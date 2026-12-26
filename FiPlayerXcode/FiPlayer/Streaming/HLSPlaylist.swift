@@ -140,7 +140,7 @@ enum HLSPlaylistParser {
                       let uri = attributes["URI"],
                       let url = URL(string: uri, relativeTo: baseURL)?.absoluteURL {
                 let parsedRange = attributes["BYTERANGE"].flatMap(parseByteRange)
-                let resolvedRange = resolvedByteRange(parsedRange, for: url, ends: &rangeEndByURL)
+                let resolvedRange = try resolvedByteRange(parsedRange, for: url, ends: &rangeEndByURL)
                 currentMap = HLSMap(
                     url: url,
                     byteRange: resolvedRange
@@ -153,7 +153,10 @@ enum HLSPlaylistParser {
                 discontinuity = true
             } else if !line.isEmpty, !line.hasPrefix("#"), let duration = pendingDuration,
                       let url = URL(string: line, relativeTo: baseURL)?.absoluteURL {
-                let resolvedRange = resolvedByteRange(pendingRange, for: url, ends: &rangeEndByURL)
+                guard segmentSequence >= 0, segmentSequence < Int.max else {
+                    throw StreamError.invalidHLSPlaylist
+                }
+                let resolvedRange = try resolvedByteRange(pendingRange, for: url, ends: &rangeEndByURL)
                 segments.append(HLSSegment(
                     sequence: segmentSequence,
                     url: url,
@@ -187,9 +190,12 @@ enum HLSPlaylistParser {
         _ range: HLSByteRange?,
         for url: URL,
         ends: inout [URL: Int]
-    ) -> HLSByteRange? {
+    ) throws -> HLSByteRange? {
         guard let range else { return nil }
         let offset = range.offset ?? ends[url] ?? 0
+        guard offset >= 0, offset <= Int.max - range.length else {
+            throw StreamError.invalidHLSPlaylist
+        }
         ends[url] = offset + range.length
         return HLSByteRange(length: range.length, offset: offset)
     }

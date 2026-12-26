@@ -27,7 +27,7 @@ struct HLSSegmentDecoder: Sendable {
             AVLinearPCMBitDepthKey: 32,
             AVLinearPCMIsFloatKey: true,
             AVLinearPCMIsBigEndianKey: false,
-            AVLinearPCMIsNonInterleaved: false
+            AVLinearPCMIsNonInterleaved: true
         ])
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw StreamError.hlsSegmentHasNoAudio }
@@ -55,10 +55,8 @@ struct HLSSegmentDecoder: Sendable {
               let description = CMSampleBufferGetFormatDescription(sampleBuffer),
               let sourceASBD = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
               let format = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: sourceASBD.mSampleRate,
-                channels: sourceASBD.mChannelsPerFrame,
-                interleaved: true
+                standardFormatWithSampleRate: sourceASBD.mSampleRate,
+                channels: sourceASBD.mChannelsPerFrame
               ),
               let destination = AVAudioPCMBuffer(
                 pcmFormat: format,
@@ -100,6 +98,20 @@ struct HLSSegmentDecoder: Sendable {
         guard status == noErr else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
 
         let sourceBuffers = UnsafeMutableAudioBufferListPointer(sourceList)
+        let channelCount = Int(format.channelCount)
+        if sourceASBD.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0, channelCount > 1 {
+            guard sourceBuffers.count == 1,
+                  let source = sourceBuffers[0].mData?.assumingMemoryBound(to: Float.self),
+                  Int(sourceBuffers[0].mDataByteSize) >= frameCount * channelCount * MemoryLayout<Float>.stride,
+                  let target = destination.floatChannelData else { throw StreamError.hlsSegmentHasNoAudio }
+            for channel in 0..<channelCount {
+                for frame in 0..<frameCount {
+                    target[channel][frame] = source[frame * channelCount + channel]
+                }
+            }
+            destination.frameLength = AVAudioFrameCount(frameCount)
+            return destination
+        }
         let destinationBuffers = UnsafeMutableAudioBufferListPointer(destination.mutableAudioBufferList)
         guard sourceBuffers.count == destinationBuffers.count else {
             throw StreamError.hlsSegmentHasNoAudio

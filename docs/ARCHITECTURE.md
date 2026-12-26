@@ -95,8 +95,10 @@ interleaved ICY metadata across arbitrary network-chunk boundaries,
 incrementally parsed with `AudioFileStream`, and converted to planar Float32
 PCM by `AVAudioConverter`. Ambiguous `application/ogg` responses are inspected
 only through their first identification packet. Ogg FLAC pages are then
-reassembled into native FLAC metadata and frame packets before Core Audio;
-Vorbis and Opus remain unsupported and are never mislabeled as FLAC. Complete
+reassembled into native FLAC metadata and frame packets before Core Audio.
+Ogg Opus uses libopus for mono/stereo packet decoding at 48 kHz. The Ogg layer
+validates page checksums and packet boundaries and applies pre-skip, output
+gain, and end-granule trimming. Vorbis remains unsupported. Complete
 metadata blocks are decoded as UTF-8 with a Latin-1 fallback, normalized into
 station/artist/title identity, and deduplicated before updating the player and
 macOS Now Playing information. A high/low watermark budget suspends network
@@ -111,15 +113,34 @@ and output route while retrying transient network, server, and stall failures
 after 1, 2, 4, 8, and 15 seconds. Stream and attempt generation tokens reject
 late callbacks. Pausing, stopping, changing output devices, or manually
 retrying cancels pending work; terminal URL, certificate, and HTTP failures are
-reported without retrying.
+reported without retrying. The liveness watchdog distinguishes a silent network
+connection from a connection that continues delivering bytes but never produces
+decoded PCM, so either failure can recover instead of leaving the player in an
+indefinite Connecting state.
 
 Original-stream recording branches after ICY demultiplexing and before decoding.
-It writes complete MP3 or ADTS AAC frames unchanged on a dedicated serial queue.
-An incomplete tail is discarded at a connection boundary so a retry cannot join
-two partial frames into a corrupt packet. Audio and a versioned JSON sidecar are
-staged beside the selected destination and moved into place only after both are
-complete. Future clean-conversion and processed-output modes will branch before
-and after DSP respectively.
+It writes complete MP3, ADTS AAC, native FLAC frames, or Ogg FLAC pages unchanged
+on a dedicated serial queue. An incomplete tail is discarded at a connection
+boundary so a retry cannot join two partial packets. FLAC reconnects start
+numbered part files because independent FLAC/Ogg containers cannot be safely
+concatenated; the sidecar lists every resulting audio file. Audio and a versioned
+JSON sidecar are staged beside the selected destination and moved into place only
+after all files are complete. Clean-conversion recording receives decoded
+Float32 buffers before they enter `PCMOutputEngine`, then writes FLAC, 24-bit
+WAV, 24-bit ALAC, or a selected AAC bitrate on its own serial queue. It therefore
+captures neither preamp nor EQ changes. It uses the same atomic audio-plus-sidecar
+finalization; processed-output recording instead branches from the equalizer
+output tap. A bounded pool of preallocated PCM buffers moves audio off Core
+Audio's render thread before encoding, and overloads, dropped frames, plus
+timestamped preamp and EQ changes are preserved in the technical sidecar.
+
+For unencrypted HLS, the recorder saves each complete segment accepted by the
+playback decoder and its initialization bytes before DSP. Requested byte ranges
+are stored as standalone local resources. A reconnect, sequence gap,
+discontinuity, or initialization change starts another offline playlist rather
+than concatenating unrelated timelines. Reconnecting at the live edge can
+replay overlapping segments in a new part. The archive folder and its sidecar
+are staged together; the sidecar lists the local playlists in capture order.
 
 ### DSP Graph
 

@@ -62,7 +62,7 @@ struct ContentView: View {
         .onReceive(progressTimer) { _ in
             guard !isScrubbing else { return }
             displayedPlaybackTime = playback.currentTime
-            playback.refreshOriginalStreamRecordingStatus()
+            playback.refreshStreamRecordingStatus()
         }
         .onReceive(meterTimer) { date in
             playback.refreshDSPMeters(at: date)
@@ -217,16 +217,18 @@ struct ContentView: View {
                     Metric(label: "Station", value: stream.stationName),
                     Metric(label: "Source", value: stream.inspection.codec.rawValue),
                     Metric(label: "Processing", value: stream.decodedFormat?.summary ?? "Waiting for audio"),
-                    Metric(label: "Bitrate", value: stream.inspection.reportedBitrateKbps.map { "\($0) kbps reported" } ?? "Not reported"),
+                    Metric(label: "Bitrate", value: stream.measuredBitrateKbps.map { "~\($0) kbps measured" } ?? "Not measured"),
+                    Metric(label: "Reported Bitrate", value: stream.inspection.reportedBitrateKbps.map { "\($0) kbps" } ?? "Not reported"),
                     Metric(label: "Output", value: playback.outputFormat?.summary ?? "Unavailable")
                 ])
-                if stream.inspection.supportsOriginalStreamRecording {
-                    streamRecordingRow
-                } else {
-                    Text("Original-stream recording is not available for this stream format yet.")
+                if let failure = playback.lastStreamFailure {
+                    Label(failure, systemImage: "exclamationmark.triangle")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                 }
+                streamRecordingRow(stream: stream)
             }
 
             Divider()
@@ -282,20 +284,25 @@ struct ContentView: View {
     }
 
     @ViewBuilder
-    private var streamRecordingRow: some View {
+    private func streamRecordingRow(stream: LiveStreamInfo) -> some View {
         HStack(spacing: 12) {
             switch playback.streamRecordingState {
             case let .recording(progress):
                 Button {
-                    playback.stopOriginalStreamRecording()
+                    playback.stopStreamRecording()
                 } label: {
                     Label("Stop Recording", systemImage: "stop.circle.fill")
                 }
                 .tint(.red)
 
                 recordingDetail(
-                    "Original stream • \(progress.elapsed.formattedDuration) • \(formattedByteCount(progress.bytesWritten))"
+                    "\(progress.mode.rawValue) • \(progress.elapsed.formattedDuration) • \(formattedByteCount(progress.bytesWritten))"
                 )
+                if progress.isClippingDetected {
+                    Text("CLIP")
+                        .font(.caption.bold().monospaced())
+                        .foregroundStyle(.red)
+                }
 
             case let .finalizing(progress):
                 ProgressView()
@@ -303,35 +310,101 @@ struct ContentView: View {
                 recordingDetail("Finalizing \(progress.destinationURL.lastPathComponent)")
 
             case let .completed(result):
-                Button {
-                    playback.chooseOriginalStreamRecordingDestination()
-                } label: {
-                    Label("Record", systemImage: "record.circle")
-                }
+                streamRecordingMenu(stream: stream)
                 recordingDetail("Saved \(result.audioURL.lastPathComponent) • \(formattedByteCount(result.bytesWritten))")
+                if result.isClippingDetected {
+                    Text("CLIP recorded")
+                        .font(.caption.bold())
+                        .foregroundStyle(.red)
+                }
 
             case let .failed(message):
-                Button {
-                    playback.chooseOriginalStreamRecordingDestination()
-                } label: {
-                    Label("Record", systemImage: "record.circle")
-                }
+                streamRecordingMenu(stream: stream)
                 Text(message)
                     .font(.caption)
                     .foregroundStyle(.red)
                     .lineLimit(2)
 
             case .idle:
-                Button {
-                    playback.chooseOriginalStreamRecordingDestination()
-                } label: {
-                    Label("Record", systemImage: "record.circle")
-                }
-                recordingDetail("Original compressed stream")
+                streamRecordingMenu(stream: stream)
+                recordingDetail(
+                    stream.decodedFormat == nil
+                        ? "Waiting for decoded audio"
+                        : "Original, clean, or processed output"
+                )
             }
             Spacer(minLength: 0)
         }
         .buttonStyle(.bordered)
+    }
+
+    private func streamRecordingMenu(stream: LiveStreamInfo) -> some View {
+        Menu {
+            if stream.inspection.supportsOriginalStreamRecording {
+                Button(
+                    stream.inspection.delivery == .hls ? "Original HLS Archive" : "Original Stream",
+                    systemImage: "waveform"
+                ) {
+                    playback.chooseOriginalStreamRecordingDestination()
+                }
+                Divider()
+            }
+
+            Button(
+                stream.inspection.supportsOriginalStreamRecording
+                    ? "Recommended — Original \(stream.inspection.codec.rawValue)"
+                    : "Recommended — FLAC",
+                systemImage: "checkmark"
+            ) {
+                if stream.inspection.supportsOriginalStreamRecording {
+                    playback.chooseOriginalStreamRecordingDestination()
+                } else {
+                    playback.chooseConvertedStreamRecordingDestination(preset: .recommended)
+                }
+            }
+
+            Menu("Clean Conversion") {
+                Button("FLAC — Lossless") {
+                    playback.chooseConvertedStreamRecordingDestination(preset: .flac)
+                }
+                Button("WAV — 24-bit") {
+                    playback.chooseConvertedStreamRecordingDestination(preset: .wav24)
+                }
+                Button("ALAC — 24-bit") {
+                    playback.chooseConvertedStreamRecordingDestination(preset: .alac24)
+                }
+                Menu("AAC") {
+                    ForEach([192, 256, 320], id: \.self) { bitrate in
+                        Button("\(bitrate) kbps") {
+                            playback.chooseConvertedStreamRecordingDestination(preset: .aac(bitrate))
+                        }
+                    }
+                }
+            }
+
+            Menu("Processed Output") {
+                Button("FLAC — Lossless") {
+                    playback.chooseProcessedStreamRecordingDestination(preset: .flac)
+                }
+                Button("WAV — 24-bit") {
+                    playback.chooseProcessedStreamRecordingDestination(preset: .wav24)
+                }
+                Button("ALAC — 24-bit") {
+                    playback.chooseProcessedStreamRecordingDestination(preset: .alac24)
+                }
+                Menu("AAC") {
+                    ForEach([192, 256, 320], id: \.self) { bitrate in
+                        Button("\(bitrate) kbps") {
+                            playback.chooseProcessedStreamRecordingDestination(preset: .aac(bitrate))
+                        }
+                    }
+                }
+            }
+        } label: {
+            Label("Record", systemImage: "record.circle")
+        }
+        .disabled(stream.decodedFormat == nil)
+        .help("Record the original stream, clean decoded audio, or processed output")
     }
 
     private func recordingDetail(_ value: String) -> some View {

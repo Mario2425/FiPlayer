@@ -21,11 +21,22 @@ struct AudioFormatInfo: Equatable, Sendable {
     let codingKind: AudioCodingKind
 
     init(format: AVAudioFormat) {
+        self.init(format: format, sourceBitDepth: nil)
+    }
+
+    init(file: AVAudioFile) {
+        let format = file.fileFormat
+        let depth = format.streamDescription.pointee.mFormatID == kAudioFormatFLAC
+            ? Self.flacBitDepth(at: file.url) : nil
+        self.init(format: format, sourceBitDepth: depth)
+    }
+
+    private init(format: AVAudioFormat, sourceBitDepth: UInt32?) {
         let description = format.streamDescription.pointee
         formatName = Self.name(for: description.mFormatID)
         sampleRate = description.mSampleRate
         channelCount = description.mChannelsPerFrame
-        bitDepth = Self.bitDepth(for: description)
+        bitDepth = sourceBitDepth ?? Self.bitDepth(for: description)
         isInterleaved = format.isInterleaved
         codingKind = Self.codingKind(for: description.mFormatID)
     }
@@ -78,6 +89,18 @@ struct AudioFormatInfo: Equatable, Sendable {
         default:
             return nil
         }
+    }
+
+    private static func flacBitDepth(at url: URL) -> UInt32? {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        guard let header = try? file.read(upToCount: 42), header.count == 42,
+              header.starts(with: "fLaC".utf8),
+              header[4] & 0x7F == 0, header[5..<8].elementsEqual([0, 0, 34]) else { return nil }
+
+        // STREAMINFO packs the five-bit sample depth minus one across these bytes.
+        let depth = (UInt32(header[20] & 1) << 4) + UInt32(header[21] >> 4) + 1
+        return depth >= 4 ? depth : nil
     }
 
     private static func codingKind(for formatID: AudioFormatID) -> AudioCodingKind {

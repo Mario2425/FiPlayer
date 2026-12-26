@@ -11,3 +11,17 @@ range, and true-peak measurement.
 
 The complete upstream license text is included at
 `FiPlayerXcode/FiPlayer/Vendor/libebur128/LICENSE.txt`.
+
+## Xiph Opus and Ogg
+
+FiPlayer uses the Opus packet decoder through the
+[Opus XCFramework 0.3.0](https://github.com/sbooth/opus-binary-xcframework/tree/0.3.0),
+which links to the
+[Ogg XCFramework 0.1.3](https://github.com/sbooth/ogg-binary-xcframework/tree/0.1.3).
+Xcode pins both packages in `Package.resolved`.
+
+Upstream license notices:
+[Opus](https://github.com/xiph/opus/blob/main/COPYING),
+[Opusfile](https://github.com/xiph/opusfile/blob/master/COPYING),
+[libopusenc](https://github.com/xiph/libopusenc/blob/master/COPYING), and
+[Ogg](https://github.com/xiph/ogg/blob/master/COPYING).

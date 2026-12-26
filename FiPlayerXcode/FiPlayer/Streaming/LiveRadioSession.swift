@@ -8,6 +8,7 @@ import Foundation
 
 protocol LiveRadioSessioning: AnyObject {
     var onCompressedAudio: ((Data) -> Void)? { get set }
+    var onBitrate: (@MainActor (Int) -> Void)? { get set }
     var onFormat: (@MainActor (AVAudioFormat) -> Void)? { get set }
     var onPCMBuffer: (@MainActor (AVAudioPCMBuffer) -> Void)? { get set }
     var onMetadata: (@MainActor (ICYTrackMetadata) -> Void)? { get set }
@@ -20,20 +21,33 @@ protocol LiveRadioSessioning: AnyObject {
     func stop()
 }
 
+extension LiveRadioSessioning {
+    var onBitrate: (@MainActor (Int) -> Void)? {
+        get { nil }
+        set {}
+    }
+}
+
 final class LiveRadioSession: NSObject, LiveRadioSessioning, URLSessionDataDelegate, @unchecked Sendable {
-    var onCompressedAudio: ((Data) -> Void)?
+    private var compressedAudioHandler: ((Data) -> Void)?
+    var onCompressedAudio: ((Data) -> Void)? {
+        get { stateLock.withLock { compressedAudioHandler } }
+        set { stateLock.withLock { compressedAudioHandler = newValue } }
+    }
     var onFormat: (@MainActor (AVAudioFormat) -> Void)?
+    var onBitrate: (@MainActor (Int) -> Void)?
     var onPCMBuffer: (@MainActor (AVAudioPCMBuffer) -> Void)?
     var onMetadata: (@MainActor (ICYTrackMetadata) -> Void)?
     var onFailure: (@MainActor (Error) -> Void)?
 
     private let inspection: StreamInspection
-    private let decoder: CompressedStreamDecoder
+    private let decoder: any RadioAudioDecoding
     private var oggFLACDemultiplexer: OggFLACDemultiplexer?
     private let delegateQueue: OperationQueue
     private let stateLock = NSLock()
     private var demultiplexer: ICYAudioDemultiplexer
     private var budget = StreamBufferBudget()
+    private var bitrateMeter = StreamBitrateMeter()
     private var task: URLSessionDataTask?
     private var session: URLSession!
     private var isStopped = false
@@ -41,17 +55,28 @@ final class LiveRadioSession: NSObject, LiveRadioSessioning, URLSessionDataDeleg
     private var isTaskSuspended = false
     private var lastTrackMetadata: ICYTrackMetadata?
     private var lastNetworkActivity = ContinuousClock.now
+    private var streamStartedAt = ContinuousClock.now
+    private var hasReceivedAudio = false
+    private var hasDecodedAudio = false
     private var stallWatchdog: Task<Void, Never>?
-    private let stallTimeout: Duration = .seconds(20)
+    private let livenessPolicy: StreamLivenessPolicy
 
-    init(inspection: StreamInspection) throws {
-        guard inspection.delivery == .direct,
-              [.mp3, .aac, .aacPlus, .flac].contains(inspection.codec) else {
+    init(
+        inspection: StreamInspection,
+        livenessPolicy: StreamLivenessPolicy = .standard,
+        configuration: URLSessionConfiguration = .ephemeral
+    ) throws {
+        guard inspection.isPlayableDirectStream else {
             throw StreamError.unsupportedForPlayback
         }
 
         self.inspection = inspection
-        decoder = try CompressedStreamDecoder(codec: inspection.codec)
+        self.livenessPolicy = livenessPolicy
+        if inspection.codec == .opus {
+            decoder = OggOpusDecoder()
+        } else {
+            decoder = try CompressedStreamDecoder(codec: inspection.codec)
+        }
         oggFLACDemultiplexer = inspection.isOggFLAC ? OggFLACDemultiplexer() : nil
         demultiplexer = ICYAudioDemultiplexer(metadataInterval: inspection.metadataInterval)
         delegateQueue = OperationQueue()
@@ -60,7 +85,6 @@ final class LiveRadioSession: NSObject, LiveRadioSessioning, URLSessionDataDeleg
         delegateQueue.qualityOfService = .userInitiated
         super.init()
 
-        let configuration = URLSessionConfiguration.ephemeral
         configuration.waitsForConnectivity = true
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 7 * 24 * 60 * 60
@@ -73,8 +97,10 @@ final class LiveRadioSession: NSObject, LiveRadioSessioning, URLSessionDataDeleg
         decoder.onPCMBuffer = { [weak self] buffer in
             self?.receivedDecodedBuffer(buffer)
         }
-        decoder.onError = { [weak self] error in
-            self?.fail(error)
+        decoder.onPacketTiming = { [weak self] bytes, seconds in
+            guard let self, let bitrate = bitrateMeter.add(bytes: bytes, seconds: seconds),
+                  let callback = onBitrate else { return }
+            Task { @MainActor in callback(bitrate) }
         }
     }
 
@@ -90,6 +116,8 @@ final class LiveRadioSession: NSObject, LiveRadioSessioning, URLSessionDataDeleg
         let newTask = session.dataTask(with: request)
         task = newTask
         lastNetworkActivity = .now
+        streamStartedAt = .now
+        hasDecodedAudio = false
         startStallWatchdogLocked()
         stateLock.unlock()
         newTask.resume()
@@ -104,6 +132,9 @@ final class LiveRadioSession: NSObject, LiveRadioSessioning, URLSessionDataDeleg
 
     func resume() {
         stateLock.lock()
+        if isUserPaused, !hasDecodedAudio {
+            streamStartedAt = .now
+        }
         isUserPaused = false
         updateTaskSuspensionLocked()
         stateLock.unlock()
@@ -171,7 +202,12 @@ final class LiveRadioSession: NSObject, LiveRadioSessioning, URLSessionDataDeleg
 
         let result = demultiplexer.consume(data)
         if !result.audio.isEmpty {
-            onCompressedAudio?(result.audio)
+            stateLock.withLock {
+                if !isStopped {
+                    hasReceivedAudio = true
+                    compressedAudioHandler?(result.audio)
+                }
+            }
         }
         for block in result.metadataBlocks {
             guard let metadata = ICYMetadataParser.parse(block), metadata != lastTrackMetadata else {
@@ -215,6 +251,7 @@ final class LiveRadioSession: NSObject, LiveRadioSessioning, URLSessionDataDeleg
     private func receivedDecodedBuffer(_ buffer: AVAudioPCMBuffer) {
         let duration = Double(buffer.frameLength) / buffer.format.sampleRate
         stateLock.lock()
+        hasDecodedAudio = true
         _ = budget.add(duration)
         updateTaskSuspensionLocked()
         let stopped = isStopped
@@ -245,25 +282,27 @@ final class LiveRadioSession: NSObject, LiveRadioSessioning, URLSessionDataDeleg
         stallWatchdog?.cancel()
         stallWatchdog = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
+                try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled, let self else { return }
 
-                let (shouldCheck, elapsed) = self.stallSnapshot()
-
-                if shouldCheck, elapsed >= self.stallTimeout {
-                    self.fail(StreamError.connectionStalled)
+                if let failure = self.livenessFailure() {
+                    self.fail(failure)
                     return
                 }
             }
         }
     }
 
-    private func stallSnapshot() -> (shouldCheck: Bool, elapsed: Duration) {
+    private func livenessFailure() -> StreamError? {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return (
-            !isStopped && !isTaskSuspended,
-            lastNetworkActivity.duration(to: .now)
+        guard !isStopped, !isTaskSuspended else { return nil }
+        let now = ContinuousClock.now
+        return livenessPolicy.failure(
+            networkIdle: lastNetworkActivity.duration(to: now),
+            startupElapsed: streamStartedAt.duration(to: now),
+            hasReceivedAudio: hasReceivedAudio,
+            hasDecodedAudio: hasDecodedAudio
         )
     }
 

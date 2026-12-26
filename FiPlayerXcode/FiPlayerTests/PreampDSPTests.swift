@@ -98,6 +98,67 @@ struct PreampDSPTests {
         output.shutdown()
     }
 
+    @Test @MainActor func preparedOutputEngineSchedulesChangingRadioFormats() throws {
+        let engine = AVAudioEngine()
+        let output = PCMOutputEngine(engine: engine)
+        defer { output.shutdown() }
+        let hardwareFormat = try #require(output.outputFormat)
+        for (rate, channels): (Double, AVAudioChannelCount) in [
+            (44_100, 2), (96_000, 2), (48_000, 1), (48_000, 2), (44_100, 2)
+        ] {
+            // Output-device selection prepares the graph before the first stream format arrives.
+            engine.prepare()
+            let format = try #require(AVAudioFormat(
+                commonFormat: .pcmFormatFloat32, sampleRate: rate,
+                channels: channels, interleaved: false
+            ))
+            let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512))
+            try output.prepareForStreaming(format: format)
+            buffer.frameLength = 512
+            for audio in UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList) {
+                if let data = audio.mData { memset(data, 0, Int(audio.mDataByteSize)) }
+            }
+            output.scheduleStreamBuffer(buffer) {}
+            #expect(output.outputFormat?.sampleRate == hardwareFormat.sampleRate)
+            #expect(output.outputFormat?.channelCount == hardwareFormat.channelCount)
+        }
+        let interleaved = try #require(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: true
+        ))
+        #expect(throws: (any Error).self) { try output.prepareForStreaming(format: interleaved) }
+    }
+
+    @Test func processedOutputCaptureCopiesRenderBuffersOffTheAudioThread() throws {
+        let format = try #require(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            channels: 2,
+            interleaved: false
+        ))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4))
+        buffer.frameLength = 4
+        let channels = try #require(buffer.floatChannelData)
+        let expected: [[Float]] = [[0.1, 0.2, 0.3, 0.4], [-0.1, -0.2, -0.3, -0.4]]
+        for channel in 0..<2 {
+            for frame in 0..<4 { channels[channel][frame] = expected[channel][frame] }
+        }
+
+        let collector = CapturedSampleCollector()
+        let capture = try ProcessedOutputCapture(
+            format: format,
+            capacity: 16,
+            bufferCount: 2,
+            handler: { collector.capture($0) },
+            failureHandler: { collector.fail($0) }
+        )
+        capture.consume(buffer)
+        let droppedFrames = capture.stop()
+
+        #expect(droppedFrames == 0)
+        #expect(collector.samples == expected)
+        #expect(collector.error == nil)
+    }
+
     @Test func equalizerBellAndAllPassResponsesMatchTheirContracts() {
         let sampleRate = 48_000.0
         let bell = EQBand(filterType: .bell, frequency: 1_000, gain: 6, q: 1)
@@ -506,6 +567,32 @@ struct PreampDSPTests {
         let rms = sqrt(sum / Double(range.count))
         let referenceRMS = referenceAmplitude / sqrt(2)
         return 20 * log10(rms / referenceRMS)
+    }
+}
+
+private final class CapturedSampleCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var capturedSamples: [[Float]] = []
+    private var capturedError: Error?
+
+    var samples: [[Float]] {
+        lock.withLock { capturedSamples }
+    }
+
+    var error: Error? {
+        lock.withLock { capturedError }
+    }
+
+    func capture(_ buffer: AVAudioPCMBuffer) {
+        guard let channels = buffer.floatChannelData else { return }
+        let values = (0..<Int(buffer.format.channelCount)).map { channel in
+            Array(UnsafeBufferPointer(start: channels[channel], count: Int(buffer.frameLength)))
+        }
+        lock.withLock { capturedSamples = values }
+    }
+
+    func fail(_ error: Error) {
+        lock.withLock { capturedError = error }
     }
 }
 

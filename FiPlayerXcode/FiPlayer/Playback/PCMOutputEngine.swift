@@ -27,6 +27,11 @@ protocol PCMOutputRouting: AnyObject {
     func stop()
     func configurePreamp(_ configuration: PreampConfiguration)
     func configureEqualizer(_ configuration: EqualizerConfiguration)
+    func startProcessedOutputCapture(
+        handler: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
+        failureHandler: @escaping @Sendable (Error) -> Void
+    ) throws
+    func stopProcessedOutputCapture() -> Int64
     func readAndResetDSPMeter() -> DSPMeterSnapshot
     func selectOutputDevice(_ deviceID: AudioObjectID) throws
     func shutdown()
@@ -36,6 +41,11 @@ extension PCMOutputRouting {
     func configurePreamp(_ configuration: PreampConfiguration) {}
     func configureEqualizer(_ configuration: EqualizerConfiguration) {}
     func readAndResetDSPMeter() -> DSPMeterSnapshot { .silence }
+    func startProcessedOutputCapture(
+        handler: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
+        failureHandler: @escaping @Sendable (Error) -> Void
+    ) throws {}
+    func stopProcessedOutputCapture() -> Int64 { 0 }
     func prepareForStreaming(format: AVAudioFormat) throws {}
     func scheduleStreamBuffer(
         _ buffer: AVAudioPCMBuffer,
@@ -47,14 +57,16 @@ extension PCMOutputRouting {
 
 @MainActor
 final class PCMOutputEngine: PCMOutputRouting {
-    private let engine = AVAudioEngine()
+    private let engine: AVAudioEngine
     private let playerNode = AVAudioPlayerNode()
     private let preampUnit = AVAudioUnitEQ(numberOfBands: 1)
     private let equalizerUnit = AVAudioUnitEQ(numberOfBands: EqualizerConfiguration.maximumSectionCount)
     private let meter = LiveDSPMeter()
+    private let processedCaptureSlot = ProcessedOutputCaptureSlot()
     private var playerConnectionFormat: AVAudioFormat?
 
-    init() {
+    init(engine: AVAudioEngine = AVAudioEngine()) {
+        self.engine = engine
         preampUnit.bands[0].bypass = true
         engine.attach(playerNode)
         engine.attach(preampUnit)
@@ -62,7 +74,7 @@ final class PCMOutputEngine: PCMOutputRouting {
         engine.connect(playerNode, to: preampUnit, format: nil)
         engine.connect(preampUnit, to: equalizerUnit, format: nil)
         engine.connect(equalizerUnit, to: engine.mainMixerNode, format: nil)
-        installMeterTaps(on: equalizerUnit)
+        installMeterTaps()
         configureEqualizer(.bypassed)
     }
 
@@ -172,6 +184,24 @@ final class PCMOutputEngine: PCMOutputRouting {
         meter.readAndReset()
     }
 
+    func startProcessedOutputCapture(
+        handler: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
+        failureHandler: @escaping @Sendable (Error) -> Void
+    ) throws {
+        _ = stopProcessedOutputCapture()
+        let format = equalizerUnit.outputFormat(forBus: 0)
+        let capture = try ProcessedOutputCapture(
+            format: format,
+            handler: handler,
+            failureHandler: failureHandler
+        )
+        processedCaptureSlot.install(capture)
+    }
+
+    func stopProcessedOutputCapture() -> Int64 {
+        processedCaptureSlot.remove()?.stop() ?? 0
+    }
+
     func selectOutputDevice(_ deviceID: AudioObjectID) throws {
         engine.stop()
 
@@ -196,6 +226,7 @@ final class PCMOutputEngine: PCMOutputRouting {
     }
 
     func shutdown() {
+        _ = stopProcessedOutputCapture()
         playerNode.stop()
         engine.stop()
         playerNode.removeTap(onBus: 0)
@@ -204,17 +235,22 @@ final class PCMOutputEngine: PCMOutputRouting {
         meter.reset()
     }
 
-    private func installMeterTaps(on outputNode: AVAudioNode) {
+    private func installMeterTaps() {
         let bufferSize: AVAudioFrameCount = 512
         playerNode.installTap(onBus: 0, bufferSize: bufferSize, format: nil) { [meter] buffer, _ in
             meter.record(buffer, stage: .input)
         }
-        outputNode.installTap(onBus: 0, bufferSize: bufferSize, format: nil) { [meter] buffer, _ in
+        equalizerUnit.installTap(onBus: 0, bufferSize: bufferSize, format: nil) { [meter, processedCaptureSlot] buffer, _ in
             meter.record(buffer, stage: .output)
+            processedCaptureSlot.consume(buffer)
         }
     }
 
     private func configurePlayerConnection(format: AVAudioFormat) throws {
+        guard format.commonFormat == .pcmFormatFloat32, !format.isInterleaved,
+              format.sampleRate.isFinite, format.sampleRate > 0, format.channelCount > 0 else {
+            throw PCMOutputEngineError.unsupportedProcessingFormat
+        }
         if playerConnectionFormat?.isEqual(format) == true { return }
 
         let wasRunning = engine.isRunning
@@ -223,12 +259,17 @@ final class PCMOutputEngine: PCMOutputRouting {
             engine.stop()
         }
         playerNode.removeTap(onBus: 0)
+        equalizerUnit.removeTap(onBus: 0)
+        engine.disconnectNodeOutput(equalizerUnit)
+        engine.disconnectNodeOutput(preampUnit)
         engine.disconnectNodeOutput(playerNode)
+
+        // A prepared graph can initialize an effect during connect. Set its output first.
+        engine.connect(equalizerUnit, to: engine.mainMixerNode, format: format)
+        engine.connect(preampUnit, to: equalizerUnit, format: format)
         engine.connect(playerNode, to: preampUnit, format: format)
         playerConnectionFormat = format
-        playerNode.installTap(onBus: 0, bufferSize: 512, format: nil) { [meter] buffer, _ in
-            meter.record(buffer, stage: .input)
-        }
+        installMeterTaps()
 
         if wasRunning {
             engine.prepare()
@@ -262,12 +303,15 @@ final class PCMOutputEngine: PCMOutputRouting {
 }
 
 private enum PCMOutputEngineError: LocalizedError {
+    case unsupportedProcessingFormat
     case fileTooLong
     case outputAudioUnitUnavailable
     case couldNotSelectDevice(OSStatus)
 
     var errorDescription: String? {
         switch self {
+        case .unsupportedProcessingFormat:
+            "The output engine requires planar 32-bit floating-point PCM."
         case .fileTooLong:
             "This file is too long for the current single-segment scheduler."
         case .outputAudioUnitUnavailable:

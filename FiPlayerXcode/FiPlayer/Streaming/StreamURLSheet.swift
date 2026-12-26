@@ -85,7 +85,7 @@ struct StreamURLSheet: View {
 
     private func unsupportedMessage(for inspection: StreamInspection) -> String {
         if inspection.contentType?.lowercased().contains("ogg") == true {
-            return "This Ogg stream is not FLAC. Vorbis and Opus playback are not implemented yet."
+            return "FiPlayer supports Ogg FLAC and mono or stereo Ogg Opus. Other Ogg formats are not supported yet."
         }
         return "This stream's audio format is not supported yet."
     }

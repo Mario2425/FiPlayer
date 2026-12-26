@@ -62,18 +62,16 @@ struct StreamResolver: Sendable {
         let audioInfo = Self.keyValuePairs(response.header("ice-audio-info"))
         let bitrateText = response.header("icy-br") ?? audioInfo["bitrate"]
         let rateText = audioInfo["samplerate"] ?? audioInfo["sample_rate"]
+        let codec = Self.codec(contentType: contentType, delivery: delivery, probeBody: response.body)
+        let isOggFLAC = codec == .flac && response.body.starts(with: Data("OggS".utf8))
         return StreamInspection(
             requestedURL: requestedURL,
             resolvedURL: response.finalURL,
             stationName: response.header("icy-name"),
             genre: response.header("icy-genre"),
-            codec: Self.codec(
-                contentType: contentType,
-                delivery: delivery,
-                probeBody: response.body
-            ),
+            codec: codec,
             delivery: delivery,
-            contentType: contentType,
+            contentType: isOggFLAC ? "audio/ogg" : contentType,
             reportedBitrateKbps: bitrateText.flatMap(Self.bitrateKbps),
             reportedSampleRate: rateText.flatMap(Double.init),
             metadataInterval: response.header("icy-metaint").flatMap(Int.init)
@@ -87,11 +85,15 @@ struct StreamResolver: Sendable {
     ) -> StreamCodec {
         if delivery == .hls { return .hls }
         let type = contentType?.lowercased() ?? ""
+        if OggOpusDecoder.recognizes(probeBody) { return .opus }
+        if probeBody.starts(with: Data("OggS".utf8)) {
+            return OggFLACDemultiplexer.recognizes(probeBody) ? .flac : .unknown
+        }
+        if probeBody.starts(with: Data("fLaC".utf8)) { return .flac }
         if type.contains("mpeg") { return .mp3 }
         if type.contains("aacp") { return .aacPlus }
         if type.contains("aac") { return .aac }
         if type.contains("flac") { return .flac }
-        if type.contains("ogg"), OggFLACDemultiplexer.recognizes(probeBody) { return .flac }
         return .unknown
     }
 
@@ -118,30 +120,39 @@ struct StreamResolver: Sendable {
 }
 
 final class URLSessionStreamHTTPInspector: StreamHTTPInspecting, @unchecked Sendable {
+    private let configuration: URLSessionConfiguration
+
+    init(configuration: URLSessionConfiguration = .ephemeral) {
+        self.configuration = configuration
+    }
+
     func inspect(_ url: URL) async throws -> StreamHTTPResponse {
-        try await StreamResponseProbe(url: url).start()
+        try await StreamResponseProbe(
+            url: url, configuration: configuration.copy() as? URLSessionConfiguration ?? .ephemeral
+        ).start()
     }
 }
 
 private final class StreamResponseProbe: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let url: URL
+    private let configuration: URLSessionConfiguration
     private var session: URLSession?
     private var response: HTTPURLResponse?
     private var body = Data()
     private var continuation: CheckedContinuation<StreamHTTPResponse, Error>?
     private var readsBody = false
-    private var probesOggCodec = false
+    private var probesContainer = false
     private let maximumCodecProbeSize = 64 * 1_024
 
-    init(url: URL) {
+    init(url: URL, configuration: URLSessionConfiguration) {
         self.url = url
+        self.configuration = configuration
     }
 
     func start() async throws -> StreamHTTPResponse {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 self.continuation = continuation
-                let configuration = URLSessionConfiguration.ephemeral
                 configuration.timeoutIntervalForRequest = 15
                 configuration.timeoutIntervalForResource = 20
                 configuration.httpAdditionalHeaders = [
@@ -173,8 +184,10 @@ private final class StreamResponseProbe: NSObject, URLSessionDataDelegate, @unch
         self.response = http
         let contentType = http.value(forHTTPHeaderField: "Content-Type")
         let isPlaylist = StreamPlaylistParser.isPlaylist(contentType: contentType, url: finalURL)
-        probesOggCodec = !isPlaylist && contentType?.lowercased().contains("ogg") == true
-        readsBody = isPlaylist || probesOggCodec
+        let type = contentType?.lowercased() ?? ""
+        probesContainer = !isPlaylist && (type.contains("ogg") || type.contains("opus")
+            || type.contains("flac") || ["ogg", "oga", "opus", "flac"].contains(finalURL.pathExtension.lowercased()))
+        readsBody = isPlaylist || probesContainer
         if readsBody {
             completionHandler(.allow)
         } else {
@@ -185,14 +198,17 @@ private final class StreamResponseProbe: NSObject, URLSessionDataDelegate, @unch
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard readsBody else { return }
-        body.append(data)
-        if probesOggCodec,
-           OggFLACDemultiplexer.recognizes(body) || body.count >= maximumCodecProbeSize {
-            guard let response else { return }
-            finish(.success(makeResponse(response, body: body)))
-            dataTask.cancel()
+        if probesContainer {
+            body.append(data.prefix(maximumCodecProbeSize - body.count))
+            if body.starts(with: Data("fLaC".utf8)) || OggOpusDecoder.recognizes(body)
+                || OggFLACDemultiplexer.recognizes(body) || body.count >= maximumCodecProbeSize {
+                guard let response else { return }
+                finish(.success(makeResponse(response, body: body)))
+                dataTask.cancel()
+            }
             return
         }
+        body.append(data)
         if body.count > StreamPlaylistParser.maximumBodySize {
             finish(.failure(StreamError.responseTooLarge))
             dataTask.cancel()

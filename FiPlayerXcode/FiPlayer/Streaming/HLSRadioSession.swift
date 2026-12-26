@@ -23,12 +23,18 @@ final class HLSRadioSession: LiveRadioSessioning, @unchecked Sendable {
     private var isUserPaused = false
     private var lastFormat: AVAudioFormat?
     private var lastMetadata: ICYTrackMetadata?
-    private var cachedMaps: [HLSMap: Data] = [:]
+    private var cachedMap: (map: HLSMap, data: Data)?
+    private var originalSegmentHandler: ((HLSOriginalSegment) -> Void)?
 
-    init(inspection: StreamInspection) throws {
+    func setOriginalSegmentHandler(_ handler: ((HLSOriginalSegment) -> Void)?) {
+        stateLock.lock()
+        originalSegmentHandler = handler
+        stateLock.unlock()
+    }
+
+    init(inspection: StreamInspection, configuration: URLSessionConfiguration = .ephemeral) throws {
         guard inspection.delivery == .hls else { throw StreamError.unsupportedForPlayback }
         self.inspection = inspection
-        let configuration = URLSessionConfiguration.ephemeral
         configuration.waitsForConnectivity = true
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 60
@@ -78,7 +84,7 @@ final class HLSRadioSession: LiveRadioSessioning, @unchecked Sendable {
         let activeWorker = worker
         worker = nil
         budget.reset()
-        cachedMaps.removeAll()
+        originalSegmentHandler = nil
         stateLock.unlock()
         activeWorker?.cancel()
         session.invalidateAndCancel()
@@ -134,27 +140,44 @@ final class HLSRadioSession: LiveRadioSessioning, @unchecked Sendable {
         let segmentData = try await fetch(segment.url, byteRange: segment.byteRange)
         publishMetadataIfPresent(in: segmentData)
 
-        var decodableData = Data()
+        var initializationData: Data?
         if let map = segment.initializationMap {
-            if let cached = cachedMaps[map] {
-                decodableData.append(cached)
+            if let cachedMap, cachedMap.map == map, !segment.isDiscontinuity {
+                initializationData = cachedMap.data
             } else {
                 let mapData = try await fetch(map.url, byteRange: map.byteRange)
-                cachedMaps[map] = mapData
-                decodableData.append(mapData)
+                cachedMap = (map, mapData)
+                initializationData = mapData
             }
         }
+        var decodableData = initializationData ?? Data()
         decodableData.append(segmentData)
 
+        let fileExtension = fileExtension(for: segment)
         let buffers = try await decoder.decode(
             decodableData,
-            fileExtension: fileExtension(for: segment)
+            fileExtension: fileExtension
         )
+        try Task.checkCancellation()
+        if !buffers.isEmpty {
+            publishOriginal(HLSOriginalSegment(
+                segment: segment,
+                media: segmentData,
+                initialization: initializationData,
+                fileExtension: fileExtension
+            ))
+        }
         for buffer in buffers {
             try Task.checkCancellation()
             try await waitUntilReady()
             publish(buffer)
         }
+    }
+
+    private func publishOriginal(_ segment: HLSOriginalSegment) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if !isStopped { originalSegmentHandler?(segment) }
     }
 
     private func fetch(_ url: URL, byteRange: HLSByteRange? = nil) async throws -> Data {
@@ -163,7 +186,9 @@ final class HLSRadioSession: LiveRadioSessioning, @unchecked Sendable {
             cachePolicy: .reloadIgnoringLocalCacheData,
             timeoutInterval: 30
         )
-        if let byteRange, let offset = byteRange.offset {
+        if let byteRange {
+            guard let offset = byteRange.offset, offset >= 0, byteRange.length > 0,
+                  offset <= Int.max - byteRange.length else { throw StreamError.invalidResponse }
             request.setValue(
                 "bytes=\(offset)-\(offset + byteRange.length - 1)",
                 forHTTPHeaderField: "Range"
@@ -176,7 +201,12 @@ final class HLSRadioSession: LiveRadioSessioning, @unchecked Sendable {
         }
         if let byteRange {
             if response.statusCode == 206 {
-                return Data(data.prefix(byteRange.length))
+                let offset = byteRange.offset ?? 0
+                let expected = "bytes \(offset)-\(offset + byteRange.length - 1)/"
+                guard data.count == byteRange.length,
+                      response.value(forHTTPHeaderField: "Content-Range")?.lowercased()
+                        .hasPrefix(expected) == true else { throw StreamError.invalidResponse }
+                return data
             }
             let offset = byteRange.offset ?? 0
             guard offset >= 0, offset + byteRange.length <= data.count else {
@@ -184,6 +214,7 @@ final class HLSRadioSession: LiveRadioSessioning, @unchecked Sendable {
             }
             return data.subdata(in: offset..<(offset + byteRange.length))
         }
+        guard response.statusCode != 206 else { throw StreamError.invalidResponse }
         return data
     }
 

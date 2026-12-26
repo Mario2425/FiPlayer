@@ -29,7 +29,7 @@ struct StreamReconnectPolicy: Equatable, Sendable {
             switch streamError {
             case let .requestFailed(status):
                 return status == 408 || status == 425 || status == 429 || (500...599).contains(status)
-            case .connectionEnded, .connectionStalled:
+            case .connectionEnded, .connectionStalled, .noAudioReceived, .audioDecodeStalled:
                 return true
             case .emptyURL, .invalidURL, .unsupportedScheme, .embeddedCredentials,
                  .responseTooLarge, .emptyPlaylist, .playlistLoop, .tooManyPlaylistHops,
@@ -63,5 +63,30 @@ struct StreamReconnectPolicy: Equatable, Sendable {
         default:
             return false
         }
+    }
+}
+
+struct StreamLivenessPolicy: Equatable, Sendable {
+    let networkStallTimeout: Duration
+    let audioDecodeStartupTimeout: Duration
+
+    static let standard = StreamLivenessPolicy(
+        networkStallTimeout: .seconds(20),
+        audioDecodeStartupTimeout: .seconds(10)
+    )
+
+    func failure(
+        networkIdle: Duration,
+        startupElapsed: Duration,
+        hasReceivedAudio: Bool,
+        hasDecodedAudio: Bool
+    ) -> StreamError? {
+        if networkIdle >= networkStallTimeout {
+            return .connectionStalled
+        }
+        if !hasDecodedAudio, startupElapsed >= audioDecodeStartupTimeout {
+            return hasReceivedAudio ? .audioDecodeStalled : .noAudioReceived
+        }
+        return nil
     }
 }

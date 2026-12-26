@@ -46,25 +46,48 @@ The project has three priorities:
 - Direct Icecast/Shoutcast MP3, AAC, HE-AAC, native FLAC, and Ogg-contained
   FLAC playback with incremental Core Audio decoding, bounded buffering,
   pause/stop, and system media controls
+- Direct mono and stereo Ogg Opus radio playback at 48 kHz through the same
+  DSP and meters, with clean-conversion and processed-output recording
 - Unencrypted HLS live playback with master/media playlists, live-edge startup,
   master-playlist variant selection, MPEG-TS and fragmented-MP4 decoding, byte ranges,
   discontinuities, and timed-ID3 track metadata
 - Live ICY station and track metadata with artist/title updates, a restrained
   LIVE identity in the player, and matching macOS Now Playing information
-- Stall and disconnect recovery with bounded automatic retries, visible
-  connection states, pause/stop cancellation, and immediate manual retry
-- Original-stream recording for direct MP3, AAC, and HE-AAC radio: compressed
-  audio frames are saved without decoding or re-encoding, ICY metadata blocks
-  are excluded, and reconnects resume at a valid frame boundary
-- Atomic recording finalization with a neighboring JSON sidecar containing
-  source details, reported technical values, track changes, reconnect events,
-  and any partial bytes discarded at connection boundaries
+- Direct-radio bitrate estimates from compressed audio packets during startup
+  buffering and playback, shown separately from station-reported bitrate
+- Network-stall, decoder-startup, and disconnect recovery with bounded
+  automatic retries, visible connection states, pause/stop cancellation, and
+  immediate manual retry. The latest failure stays visible during retries.
+- Original-stream recording for direct MP3, AAC, HE-AAC, native FLAC, and
+  Ogg-contained FLAC radio without decoding or re-encoding. ICY metadata is
+  excluded; compressed frames and Ogg pages are boundary-checked, while FLAC
+  reconnects begin numbered part files so each saved container remains valid
+- Original unencrypted HLS recording saves the selected rendition as an archive
+  folder with untouched media segments, initialization data, and local
+  `.m3u8` playlists. Open a playlist in a compatible HLS player for offline
+  playback; use Clean Conversion for a single conventional audio file.
+- Clean pre-DSP recording for every playable radio source as 24-bit FLAC, 24-bit WAV,
+  24-bit ALAC, or AAC at 192/256/320 kbps; Recommended preserves the original
+  stream when supported and otherwise selects lossless FLAC
+- Processed-output recording in the same formats after FiPlayer's preamp and
+  parametric EQ, with live clipping indication and timestamped DSP-setting
+  changes in the technical sidecar
+- Recordings and their JSON logs are saved together in the folder you choose.
+  The log contains
+  source details, reported technical values, output settings, track changes,
+  reconnect events, and any partial bytes discarded at connection boundaries
 - Radio PCM follows the same preamp, parametric EQ, stereo meters, output-device
   routing, and decoded sample-rate matching path as local files
 
 > [!NOTE]
-> Encrypted HLS, Ogg Vorbis/Opus, HLS/FLAC original-stream recording, and
-> converted/processed recording modes are later radio milestones.
+> Encrypted HLS, Ogg Vorbis, and original-stream recording for Opus remain
+> unsupported. Ogg Opus support is currently for radio URLs, not local files.
+
+Choose **Record** while a stream is playing, select a recording mode, then
+choose a folder and click **Record Here**. **Clean Conversion** bypasses your
+preamp and EQ. Saving a lossy broadcast as FLAC preserves the decoded audio;
+it does not restore information discarded by the original encoder.
+Track title and artist appear when the stream supplies track metadata.
 
 ### Output and DSP
 
@@ -125,7 +148,7 @@ perform format conversion when required by the hardware.
 | --- | --- |
 | WAV | Playback and analysis |
 | AIFF / AIFC | Playback and analysis |
-| FLAC | Playback and analysis |
+| FLAC | Playback and analysis; local source bit depth read from the FLAC header |
 | M4A (AAC or ALAC) | Playback and analysis |
 | MP3 | Playback and analysis |
 | AAC | Playback and analysis |
@@ -163,6 +186,9 @@ format readouts are the authoritative description of the path in use. DSD and
 PCM/DSD conversion are not implemented yet.
 
 ## Build From Source
+
+The first build needs network access so Xcode can resolve the pinned Ogg and
+Opus packages. The built app bundles what it needs; Homebrew is not required.
 
 ### Requirements
 
@@ -258,8 +284,7 @@ Near-term work focuses on reliability before adding more formats:
 - Broader gapless-playback and media-control validation
 - Security-scoped bookmarks for persistent file and folder access
 - Graph-EQ presets, A/B comparison, undo, and import/export
-- Internet-radio capture conversion and processed-output recording modes
-- Ogg Vorbis and Opus
+- Ogg Vorbis and local Ogg Opus support
 - DSD-to-PCM, followed by verified DoP output and SACD image support
 - Precise PCM/DSD conversion workflows after the playback paths are proven
 
@@ -292,4 +317,5 @@ FiPlayer is available under the [Mozilla Public License 2.0](LICENSE).
 
 Loudness, LRA, and true-peak analysis use the vendored
 [`libebur128`](https://github.com/jiixyj/libebur128) project, also under the MIT
-License. See [Third-Party Notices](docs/THIRD_PARTY_NOTICES.md) for details.
+License. Ogg Opus radio uses the pinned Xiph codec frameworks described in
+[Third-Party Notices](docs/THIRD_PARTY_NOTICES.md).

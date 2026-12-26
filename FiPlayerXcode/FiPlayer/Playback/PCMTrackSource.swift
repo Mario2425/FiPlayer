@@ -45,7 +45,7 @@ final class PCMTrackSource {
             url: url,
             title: url.deletingPathExtension().lastPathComponent,
             duration: Double(file.length) / file.processingFormat.sampleRate,
-            sourceFormat: AudioFormatInfo(format: file.fileFormat),
+            sourceFormat: AudioFormatInfo(file: file),
             processingFormat: AudioFormatInfo(format: file.processingFormat)
         )
     }

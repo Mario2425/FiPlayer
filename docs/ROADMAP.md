@@ -68,19 +68,31 @@ No new codecs.
 - Bounded buffering, cancellation, pause, and stop implemented
 - Live station/title metadata, codec/rate/bitrate reporting, LIVE identity, and
   macOS Now Playing updates implemented
-- Stall detection, bounded automatic reconnect, cancellation, and manual retry
+- Network-stall and decoder-startup detection, bounded automatic reconnect,
+  cancellation, and manual retry implemented
+- Untouched MP3/AAC/FLAC original-stream recording with packet-safe boundaries,
+  segmented FLAC reconnects, atomic finalization, and a technical JSON sidecar
   implemented
-- Untouched MP3/AAC original-stream recording with frame-safe reconnects,
-  atomic finalization, and a technical JSON sidecar implemented
 - Unencrypted HLS master/media transport, live-edge scheduling, byte ranges,
   MPEG-TS/fMP4 decoding, discontinuities, and timed-ID3 metadata implemented
-- Clean conversion and processed-output recording as explicitly separate modes
-- AES-128 HLS decryption and HLS original-stream recording remain separate work
+- Clean pre-DSP FLAC/WAV/ALAC/AAC conversion with source-aware recommendation,
+  atomic finalization, and a technical JSON sidecar implemented
+- Post-preamp/EQ FLAC/WAV/ALAC/AAC recording with a bounded render-thread
+  bridge, clipping diagnostics, and timestamped DSP settings implemented
+- Original unencrypted HLS archives with untouched media and initialization
+  bytes, local playlists, and reconnect part boundaries implemented
+- Encrypted HLS remains unsupported
+
+Before calling radio release-ready, run a longer session against authorized
+MP3/AAC, FLAC, and HLS streams. Check pause/resume and recovery from a brief
+network loss, watch for stale track titles, and reopen the finished recordings.
+Check that an HLS archive opens offline with its segment files still alongside
+the playlists. Automated fixtures do not cover station-specific behavior.
 
 ## 0.2 — Ogg Codecs
 
-- Ogg Vorbis
-- Ogg Opus
+- Direct mono and stereo Ogg Opus radio playback implemented
+- Ogg Vorbis, local Ogg Opus playback, and original Opus recording remain open
 - Header-based codec detection and seeking tests
 
 Both codecs feed the existing PCM output path.

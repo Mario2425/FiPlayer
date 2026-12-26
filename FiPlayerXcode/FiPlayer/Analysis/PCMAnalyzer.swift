@@ -80,7 +80,7 @@ enum PCMAnalyzer {
             )
         }
 
-        let sourceFormat = AudioFormatInfo(format: file.fileFormat)
+        let sourceFormat = AudioFormatInfo(file: file)
         let dynamicRange = dynamicRangeAnalyzer.finish()
         let loudness = try loudnessAnalyzer.finish()
         return AudioAnalysisResult(

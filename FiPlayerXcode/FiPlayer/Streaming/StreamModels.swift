@@ -10,6 +10,7 @@ enum StreamCodec: String, Equatable, Sendable {
     case aac = "AAC"
     case aacPlus = "HE-AAC"
     case flac = "FLAC"
+    case opus = "Opus"
     case hls = "HLS"
     case unknown = "Unknown"
 }
@@ -32,7 +33,7 @@ struct StreamInspection: Equatable, Sendable {
     let metadataInterval: Int?
 
     var isPlayableDirectStream: Bool {
-        delivery == .direct && [.mp3, .aac, .aacPlus, .flac].contains(codec)
+        delivery == .direct && [.mp3, .aac, .aacPlus, .flac, .opus].contains(codec)
     }
 
     var isPlayableStream: Bool {
@@ -40,7 +41,7 @@ struct StreamInspection: Equatable, Sendable {
     }
 
     var supportsOriginalStreamRecording: Bool {
-        delivery == .direct && [.mp3, .aac, .aacPlus].contains(codec)
+        delivery == .hls || (isPlayableDirectStream && codec != .opus)
     }
 
     var isOggFLAC: Bool {
@@ -60,6 +61,7 @@ struct StreamInspection: Equatable, Sendable {
 }
 
 struct LiveStreamInfo: Equatable, Sendable {
+    var measuredBitrateKbps: Int? = nil
     let inspection: StreamInspection
     var decodedFormat: AudioFormatInfo?
     var nowPlaying: ICYTrackMetadata? = nil
@@ -109,6 +111,8 @@ enum StreamError: LocalizedError, Equatable {
     case unsupportedForPlayback
     case connectionEnded
     case connectionStalled
+    case noAudioReceived
+    case audioDecodeStalled
     case invalidHLSPlaylist
     case emptyHLSPlaylist
     case unsupportedHLSEncryption
@@ -126,9 +130,11 @@ enum StreamError: LocalizedError, Equatable {
         case .playlistLoop: "The stream playlists refer to each other in a loop."
         case .tooManyPlaylistHops: "The stream uses too many nested playlists."
         case .invalidResponse: "The server did not return a valid HTTP stream response."
-        case .unsupportedForPlayback: "FiPlayer currently plays HLS and direct MP3, AAC, HE-AAC, and FLAC streams. Other Ogg codecs are not available yet."
+        case .unsupportedForPlayback: "FiPlayer currently plays HLS and direct MP3, AAC, HE-AAC, FLAC, and Ogg Opus streams."
         case .connectionEnded: "The radio stream ended its connection."
         case .connectionStalled: "The radio stream stopped sending audio."
+        case .noAudioReceived: "No audio data arrived before the startup timeout."
+        case .audioDecodeStalled: "Audio data arrived, but FiPlayer could not decode it."
         case .invalidHLSPlaylist: "The server did not return a valid HLS playlist."
         case .emptyHLSPlaylist: "The HLS playlist does not contain playable media segments."
         case .unsupportedHLSEncryption: "This HLS stream uses segment encryption that FiPlayer does not support yet."
