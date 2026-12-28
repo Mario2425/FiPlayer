@@ -10,6 +10,86 @@ import Testing
 @testable import FiPlayer
 
 struct PreampDSPTests {
+    @Test func outputScopeLocksToBassPhaseAcrossCallbacks() throws {
+        let scope = OutputScopeCapture()
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512))
+        let channels = try #require(buffer.floatChannelData)
+        buffer.frameLength = 512
+        var reference: [SIMD2<Float>]?
+        for block in 0..<12 {
+            for index in 0..<512 {
+                let phase = Double(block * 512 + index) * 2 * .pi * 55 / 48_000
+                channels[0][index] = Float(sin(phase))
+                channels[1][index] = Float(cos(phase))
+            }
+            scope.record(buffer)
+            guard block >= 5 else { continue }
+            let points = try #require(scope.snapshot(sampleRate: 48_000))
+            #expect(abs(points[0].x) < 0.001)
+            #expect(points[0].y > 0.999)
+            if let reference {
+                #expect(zip(reference, points).allSatisfy { abs($0.x - $1.x) < 0.001 })
+            }
+            reference = points
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func outputScopePreservesStereoAcrossBuffers(interleaved: Bool) throws {
+        let scope = OutputScopeCapture()
+        let format = try #require(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: interleaved
+        ))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480))
+        buffer.frameLength = 480
+        let channels = try #require(buffer.floatChannelData)
+        for frame in 0..<480 {
+            channels[0][frame * buffer.stride] = 0.25
+            channels[1][frame * buffer.stride] = -0.5
+        }
+        scope.record(buffer)
+        #expect(scope.snapshot(sampleRate: 48_000) == nil)
+        scope.record(buffer)
+        let points = try #require(scope.snapshot(sampleRate: 48_000))
+        #expect(points.count == 256)
+        #expect(points.allSatisfy { $0 == SIMD2<Float>(0.25, -0.5) })
+        #expect(scope.snapshot(sampleRate: 48_000) == nil)
+        scope.reset()
+        scope.record(buffer)
+        #expect(scope.snapshot(sampleRate: 48_000) == nil)
+    }
+
+    @Test @MainActor func outputMonitorsSeeEachRenderBlockBeforeTheTapBatches() throws {
+        let engine = AVAudioEngine()
+        let output = PCMOutputEngine(engine: engine)
+        defer { output.shutdown() }
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
+        try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 512)
+        try output.prepareForStreaming(format: format)
+
+        let source = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1_536))
+        source.frameLength = 1_536
+        let channels = try #require(source.floatChannelData)
+        for index in 0..<1_536 {
+            channels[0][index] = index < 512 ? 0.25 : 0.5
+            channels[1][index] = -0.125
+        }
+        output.scheduleStreamBuffer(source) {}
+        try output.play()
+        let rendered = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512))
+
+        #expect(try engine.renderOffline(512, to: rendered) == .success)
+        #expect(output.readAndResetDSPMeter().output == StereoPeakLevels(left: 0.25, right: 0.125))
+        #expect(output.readOutputScope() == nil)
+
+        #expect(try engine.renderOffline(512, to: rendered) == .success)
+        #expect(output.readAndResetDSPMeter().output == StereoPeakLevels(left: 0.5, right: 0.125))
+        let trace = try #require(output.readOutputScope())
+        #expect(trace.first == SIMD2<Float>(0.25, -0.125))
+        #expect(trace.last == SIMD2<Float>(0.5, -0.125))
+    }
+
     @Test func gainConversionClampsAndBypassesExactly() {
         let positive = PreampConfiguration(gainDB: 6, isEnabled: true)
         let negative = PreampConfiguration(gainDB: -6, isEnabled: true)
@@ -382,7 +462,7 @@ struct PreampDSPTests {
         #expect(attack.leftPeakHoldDB == attack.leftDB)
 
         let release = ballistics.update(.silence, at: 100.5)
-        #expect(abs(release.leftDB - -22.5) < 0.000_001)
+        #expect(abs(release.leftDB - -20.475) < 0.000_001)
         #expect(abs(release.leftPeakHoldDB) < 0.000_001)
 
         let clipped = ballistics.update(
@@ -431,8 +511,57 @@ struct PreampDSPTests {
             at: start.addingTimeInterval(0.084)
         )
         let realSilence = monitor.displayedOutput
-        #expect(abs(realSilence.leftDB - (initial.leftDB - 2.25)) < 0.000_001)
-        #expect(abs(realSilence.rightDB - (initial.rightDB - 2.25)) < 0.000_001)
+        #expect(abs(realSilence.leftDB - (initial.leftDB - 0.225)) < 0.000_001)
+        #expect(abs(realSilence.rightDB - (initial.rightDB - 0.225)) < 0.000_001)
+    }
+
+    @Test func meterFillIgnoresSmallFluctuationsWithoutLosingPeaks() {
+        var meter = StereoMeterBallistics()
+        let initial = meter.update(StereoPeakLevels(left: 0.5, right: 0.5), at: 0)
+        for frame in 1...20 {
+            let amplitude = frame.isMultiple(of: 2) ? 0.48 : 0.52
+            let display = meter.update(
+                StereoPeakLevels(left: amplitude, right: amplitude), at: Double(frame) / 60
+            )
+            #expect(display.leftDB == initial.leftDB)
+        }
+        #expect(meter.display.leftPeakHoldDB == StereoMeterScale.decibels(for: 0.52))
+        let attack = meter.update(StereoPeakLevels(left: 0.8, right: 0.8), at: 0.36)
+        #expect(attack.leftDB == StereoMeterScale.decibels(for: 0.8))
+    }
+
+    @Test func meterFillAttacksImmediatelyAndHoldsAcrossQuietFrames() throws {
+        var meter = StereoMeterBallistics()
+        _ = meter.update(StereoPeakLevels(left: 0.5, right: 0.5), at: 0)
+        let peak = try #require(StereoMeterScale.decibels(for: 0.7))
+        for frame in 1...10 {
+            let amplitude = frame.isMultiple(of: 2) ? 0.5 : 0.7
+            let display = meter.update(
+                StereoPeakLevels(left: amplitude, right: amplitude), at: Double(frame) / 60
+            )
+            #expect(display.leftDB == peak)
+            #expect(display.leftPeakHoldDB == peak)
+        }
+
+        let clipped = meter.update(StereoPeakLevels(left: 1.05, right: 0.5), at: 0.18)
+        #expect(clipped.leftClipped)
+        #expect(clipped.leftDB == StereoMeterScale.decibels(for: 1.05))
+    }
+
+    @Test @MainActor func liveMeterTracksFallingSignalQuicklyThenReleasesThroughCallbackGaps() {
+        let monitor = DSPMeterMonitor()
+        let start = Date(timeIntervalSinceReferenceDate: 10)
+        monitor.update(DSPMeterSnapshot(inputPeak: 1, outputPeak: 1), at: start)
+        monitor.update(DSPMeterSnapshot(inputPeak: 0, outputPeak: 0), at: start.addingTimeInterval(0.02))
+        #expect(monitor.displayedOutput.leftDB == 0)
+        monitor.update(DSPMeterSnapshot(inputPeak: 0.1, outputPeak: 0.1), at: start.addingTimeInterval(0.048))
+        #expect(abs(monitor.displayedOutput.leftDB + 0.18) < 0.000_001)
+        monitor.update(.silence, at: start.addingTimeInterval(0.08))
+        #expect(abs(monitor.displayedOutput.leftDB + 0.18) < 0.000_001)
+        monitor.update(.silence, at: start.addingTimeInterval(0.12))
+        #expect(abs(monitor.displayedOutput.leftDB + 1.98) < 0.000_001)
+        monitor.update(DSPMeterSnapshot(inputPeak: 1, outputPeak: 1), at: start.addingTimeInterval(0.13))
+        #expect(monitor.displayedOutput.leftDB == 0)
     }
 
     @Test @MainActor func numericMeterAggregatesQuarterSecondWindowsWithoutBlinking() {

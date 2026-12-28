@@ -129,6 +129,7 @@ final class DSPMeterMonitor: ObservableObject {
     private var ballistics = StereoMeterBallistics()
     private var numericAccumulator = DSPMeterSnapshot.silence
     private var lastNumericUpdate: Date?
+    private var lastOutputObservation: TimeInterval?
     private var lastClipDate: Date?
     private let numericUpdateInterval: TimeInterval = 0.25
     private let clipHoldDuration: TimeInterval = 2
@@ -141,7 +142,10 @@ final class DSPMeterMonitor: ObservableObject {
         let timestamp = date.timeIntervalSinceReferenceDate
         let display: StereoMeterDisplay
         if snapshot.outputWasObserved {
+            lastOutputObservation = timestamp
             display = ballistics.update(snapshot.output, at: timestamp)
+        } else if let lastOutputObservation, timestamp - lastOutputObservation >= 0.05 {
+            display = ballistics.update(.silence, at: timestamp)
         } else {
             ballistics.skipUnobservedInterval(to: timestamp)
             display = ballistics.display
@@ -170,17 +174,19 @@ final class DSPMeterMonitor: ObservableObject {
             isWarningVisible = false
             self.lastClipDate = nil
         }
-        state = DSPMeterMonitorState(
+        let nextState = DSPMeterMonitorState(
             meter: numericMeter,
             displayedOutput: display,
             isClipWarningVisible: isWarningVisible
         )
+        if state != nextState { state = nextState }
     }
 
     func reset() {
         ballistics.reset()
         numericAccumulator = .silence
         lastNumericUpdate = nil
+        lastOutputObservation = nil
         lastClipDate = nil
         state = .silence
     }

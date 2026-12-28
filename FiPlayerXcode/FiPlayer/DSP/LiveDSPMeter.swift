@@ -11,7 +11,7 @@ final class LiveDSPMeter: @unchecked Sendable {
         case output
     }
 
-    private var state = fi_peak_meter_create()
+    let state = fi_peak_meter_create()
 
     deinit {
         fi_peak_meter_destroy(state)

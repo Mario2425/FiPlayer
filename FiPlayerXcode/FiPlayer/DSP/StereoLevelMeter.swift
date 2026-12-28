@@ -152,8 +152,8 @@ private struct MeterChannel: View {
                 .foregroundStyle(.secondary)
                 .frame(width: Self.labelWidth, alignment: .leading)
 
-            Canvas { context, size in
-                drawMeter(context: &context, size: size)
+            MonitorSurface { context, bounds in
+                drawMeter(context: context, size: bounds.size)
             }
             .frame(height: 14)
 
@@ -176,59 +176,66 @@ private struct MeterChannel: View {
         return String(format: "%.1f decibels full scale%@", levelDB, clipping)
     }
 
-    private func drawMeter(context: inout GraphicsContext, size: CGSize) {
+    private func drawMeter(context: CGContext, size: CGSize) {
         let bounds = CGRect(origin: .zero, size: size)
-        let track = Path(roundedRect: bounds, cornerRadius: 2)
-        context.fill(track, with: .color(.black.opacity(0.28)))
+        let track = CGPath(roundedRect: bounds, cornerWidth: 2, cornerHeight: 2, transform: nil)
+        context.addPath(track)
+        context.setFillColor(NSColor.black.withAlphaComponent(0.28).cgColor)
+        context.fillPath()
 
         let levelPosition = StereoMeterScale.position(for: levelDB)
         drawZone(
-            context: &context,
+            context: context,
             size: size,
             from: 0,
             to: StereoMeterScale.position(for: -12),
             level: levelPosition,
-            color: .green
+            color: .systemGreen
         )
         drawZone(
-            context: &context,
+            context: context,
             size: size,
             from: StereoMeterScale.position(for: -12),
             to: StereoMeterScale.position(for: -3),
             level: levelPosition,
-            color: .orange
+            color: .systemOrange
         )
         drawZone(
-            context: &context,
+            context: context,
             size: size,
             from: StereoMeterScale.position(for: -3),
             to: 1,
             level: levelPosition,
-            color: .red
+            color: .systemRed
         )
 
         let zeroX = StereoMeterScale.position(for: 0) * size.width
-        var zeroLine = Path()
-        zeroLine.move(to: CGPoint(x: zeroX, y: 0))
-        zeroLine.addLine(to: CGPoint(x: zeroX, y: size.height))
-        context.stroke(zeroLine, with: .color(.white.opacity(0.55)), lineWidth: 1)
+        context.move(to: CGPoint(x: zeroX, y: 0))
+        context.addLine(to: CGPoint(x: zeroX, y: size.height))
+        context.setStrokeColor(NSColor.white.withAlphaComponent(0.55).cgColor)
+        context.setLineWidth(1)
+        context.strokePath()
 
         if heldPeakDB.isFinite {
             let markerX = StereoMeterScale.position(for: heldPeakDB) * size.width
-            let marker = CGRect(x: max(markerX - 1, 0), y: 0, width: 2, height: size.height)
-            context.fill(Path(marker), with: .color(.white.opacity(0.9)))
+            let marker = CGRect(x: max(markerX - 1, 0), y: 0, width: 1, height: size.height / 2)
+            context.setFillColor(NSColor.white.withAlphaComponent(0.7).cgColor)
+            context.fill(marker)
         }
 
-        context.stroke(track, with: .color(.white.opacity(0.12)), lineWidth: 0.5)
+        context.addPath(track)
+        context.setStrokeColor(NSColor.white.withAlphaComponent(0.12).cgColor)
+        context.setLineWidth(0.5)
+        context.strokePath()
     }
 
     private func drawZone(
-        context: inout GraphicsContext,
+        context: CGContext,
         size: CGSize,
         from start: Double,
         to end: Double,
         level: Double,
-        color: Color
+        color: NSColor
     ) {
         let visibleEnd = min(level, end)
         guard visibleEnd > start else { return }
@@ -238,6 +245,7 @@ private struct MeterChannel: View {
             width: (visibleEnd - start) * size.width,
             height: size.height
         )
-        context.fill(Path(rect), with: .color(color))
+        context.setFillColor(color.cgColor)
+        context.fill(rect)
     }
 }

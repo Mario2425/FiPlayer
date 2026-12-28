@@ -19,7 +19,7 @@ struct ContentView: View {
     @State private var configuredSampleRate: Double?
 
     private let progressTimer = Timer.publish(every: 0.2, on: .main, in: .common).autoconnect()
-    private let meterTimer = Timer.publish(every: 1.0 / 60.0, on: .main, in: .common).autoconnect()
+    @State private var meterTimer = Timer.publish(every: 1.0 / 60.0, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -515,6 +515,7 @@ struct ContentView: View {
                     .disabled(dspGraph.preampGainDB == 0)
                 }
 
+                OutputOscilloscope(isPlaying: playback.state == .playing, readSamples: playback.readOutputScope)
                 DSPMeterPanel(monitor: dspGraph.meterMonitor)
             }
             .padding(24)

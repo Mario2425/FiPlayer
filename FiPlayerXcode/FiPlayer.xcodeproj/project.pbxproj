@@ -570,15 +570,8 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
 /* Begin XCRemoteSwiftPackageReference section */
-		C10A00020000000000000002 /* XCRemoteSwiftPackageReference "ogg-binary-xcframework" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/sbooth/ogg-binary-xcframework";
-			requirement = {
-				kind = exactVersion;
-				version = 0.1.3;
-			};
-		};
 		C10A00020000000000000001 /* XCRemoteSwiftPackageReference "opus-binary-xcframework" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/sbooth/opus-binary-xcframework";
@@ -587,18 +580,26 @@
 				version = 0.3.0;
 			};
 		};
+		C10A00020000000000000002 /* XCRemoteSwiftPackageReference "ogg-binary-xcframework" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sbooth/ogg-binary-xcframework";
+			requirement = {
+				kind = exactVersion;
+				version = 0.1.3;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		C10A00030000000000000002 /* ogg */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = C10A00020000000000000002 /* XCRemoteSwiftPackageReference "ogg-binary-xcframework" */;
-			productName = ogg;
-		};
 		C10A00030000000000000001 /* opus */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = C10A00020000000000000001 /* XCRemoteSwiftPackageReference "opus-binary-xcframework" */;
 			productName = opus;
+		};
+		C10A00030000000000000002 /* ogg */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = C10A00020000000000000002 /* XCRemoteSwiftPackageReference "ogg-binary-xcframework" */;
+			productName = ogg;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

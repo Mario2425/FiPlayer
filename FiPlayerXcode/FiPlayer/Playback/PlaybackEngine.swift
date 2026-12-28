@@ -546,6 +546,8 @@ final class PlaybackEngine: ObservableObject {
         dspGraph.updateMeter(output.readAndResetDSPMeter(), at: date)
     }
 
+    func readOutputScope() -> [SIMD2<Float>]? { output.readOutputScope() }
+
     func shutdown() {
         let original = originalStreamRecorder
         let converted = convertedStreamRecorder

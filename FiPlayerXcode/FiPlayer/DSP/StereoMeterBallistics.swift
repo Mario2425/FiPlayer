@@ -45,6 +45,9 @@ enum StereoMeterScale {
 
 struct StereoMeterBallistics: Sendable {
     static let releaseRate = 45.0
+    static let activeReleaseRate = 60.0
+    static let transientHoldDuration = 0.045
+    static let fillDeadbandDB = 0.75
     static let peakDecayRate = 30.0
     static let peakHoldDuration = 1.0
 
@@ -90,6 +93,7 @@ private struct ChannelBallistics: Sendable {
     var isClipped = false
     private var lastUpdate: TimeInterval?
     private var peakHoldUntil: TimeInterval = 0
+    private var transientHoldUntil: TimeInterval = 0
 
     mutating func update(amplitude: Double, at timestamp: TimeInterval) {
         let measuredDB = StereoMeterScale.decibels(for: amplitude)
@@ -98,16 +102,24 @@ private struct ChannelBallistics: Sendable {
             StereoMeterScale.maximumDB
         )
         let previousUpdate = lastUpdate ?? timestamp
-        let elapsed = max(timestamp - previousUpdate, 0)
 
+        let isNewClip = amplitude > 1 && !isClipped
         if measuredDB == nil, !displayedDB.isFinite {
             displayedDB = -.infinity
-        } else if targetDB >= displayedDB {
+        } else if measuredDB != nil, !isNewClip,
+                  abs(targetDB - displayedDB) < StereoMeterBallistics.fillDeadbandDB {
+            // Only the bar fill ignores tiny oscillations; peak hold still sees every reading.
+            transientHoldUntil = timestamp + StereoMeterBallistics.transientHoldDuration
+        } else if targetDB > displayedDB {
             displayedDB = targetDB
+            transientHoldUntil = timestamp + StereoMeterBallistics.transientHoldDuration
         } else {
+            let isActive = (measuredDB ?? -.infinity) > StereoMeterScale.minimumDB
+            let releaseRate = isActive ? StereoMeterBallistics.activeReleaseRate : StereoMeterBallistics.releaseRate
+            let releaseTime = max(timestamp - max(previousUpdate, transientHoldUntil), 0)
             displayedDB = max(
                 targetDB,
-                displayedDB - (StereoMeterBallistics.releaseRate * elapsed)
+                displayedDB - (releaseRate * releaseTime)
             )
             if measuredDB == nil, displayedDB <= StereoMeterScale.minimumDB {
                 displayedDB = -.infinity

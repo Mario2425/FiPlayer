@@ -33,6 +33,7 @@ protocol PCMOutputRouting: AnyObject {
     ) throws
     func stopProcessedOutputCapture() -> Int64
     func readAndResetDSPMeter() -> DSPMeterSnapshot
+    func readOutputScope() -> [SIMD2<Float>]?
     func selectOutputDevice(_ deviceID: AudioObjectID) throws
     func shutdown()
 }
@@ -41,6 +42,7 @@ extension PCMOutputRouting {
     func configurePreamp(_ configuration: PreampConfiguration) {}
     func configureEqualizer(_ configuration: EqualizerConfiguration) {}
     func readAndResetDSPMeter() -> DSPMeterSnapshot { .silence }
+    func readOutputScope() -> [SIMD2<Float>]? { nil }
     func startProcessedOutputCapture(
         handler: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
         failureHandler: @escaping @Sendable (Error) -> Void
@@ -62,7 +64,9 @@ final class PCMOutputEngine: PCMOutputRouting {
     private let preampUnit = AVAudioUnitEQ(numberOfBands: 1)
     private let equalizerUnit = AVAudioUnitEQ(numberOfBands: EqualizerConfiguration.maximumSectionCount)
     private let meter = LiveDSPMeter()
+    private let scope = OutputScopeCapture()
     private let processedCaptureSlot = ProcessedOutputCaptureSlot()
+    private var hasRenderMonitor = false
     private var playerConnectionFormat: AVAudioFormat?
 
     init(engine: AVAudioEngine = AVAudioEngine()) {
@@ -74,6 +78,7 @@ final class PCMOutputEngine: PCMOutputRouting {
         engine.connect(playerNode, to: preampUnit, format: nil)
         engine.connect(preampUnit, to: equalizerUnit, format: nil)
         engine.connect(equalizerUnit, to: engine.mainMixerNode, format: nil)
+        hasRenderMonitor = scope.attach(to: equalizerUnit, meter: meter)
         installMeterTaps()
         configureEqualizer(.bypassed)
     }
@@ -153,6 +158,7 @@ final class PCMOutputEngine: PCMOutputRouting {
         playerNode.stop()
         equalizerUnit.reset()
         meter.reset()
+        scope.reset()
     }
 
     func configurePreamp(_ configuration: PreampConfiguration) {
@@ -182,6 +188,11 @@ final class PCMOutputEngine: PCMOutputRouting {
 
     func readAndResetDSPMeter() -> DSPMeterSnapshot {
         meter.readAndReset()
+    }
+
+    func readOutputScope() -> [SIMD2<Float>]? {
+        let rate = playerConnectionFormat?.sampleRate ?? equalizerUnit.outputFormat(forBus: 0).sampleRate
+        return scope.snapshot(sampleRate: rate)
     }
 
     func startProcessedOutputCapture(
@@ -229,6 +240,7 @@ final class PCMOutputEngine: PCMOutputRouting {
         _ = stopProcessedOutputCapture()
         playerNode.stop()
         engine.stop()
+        scope.detach()
         playerNode.removeTap(onBus: 0)
         equalizerUnit.removeTap(onBus: 0)
         equalizerUnit.reset()
@@ -240,8 +252,12 @@ final class PCMOutputEngine: PCMOutputRouting {
         playerNode.installTap(onBus: 0, bufferSize: bufferSize, format: nil) { [meter] buffer, _ in
             meter.record(buffer, stage: .input)
         }
-        equalizerUnit.installTap(onBus: 0, bufferSize: bufferSize, format: nil) { [meter, processedCaptureSlot] buffer, _ in
-            meter.record(buffer, stage: .output)
+        let usesRenderMonitor = hasRenderMonitor
+        equalizerUnit.installTap(onBus: 0, bufferSize: bufferSize, format: nil) { [meter, scope, processedCaptureSlot] buffer, _ in
+            if !usesRenderMonitor {
+                meter.record(buffer, stage: .output)
+                scope.record(buffer)
+            }
             processedCaptureSlot.consume(buffer)
         }
     }
@@ -260,6 +276,7 @@ final class PCMOutputEngine: PCMOutputRouting {
         }
         playerNode.removeTap(onBus: 0)
         equalizerUnit.removeTap(onBus: 0)
+        scope.reset()
         engine.disconnectNodeOutput(equalizerUnit)
         engine.disconnectNodeOutput(preampUnit)
         engine.disconnectNodeOutput(playerNode)
